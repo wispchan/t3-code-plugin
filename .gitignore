@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+aur/src/
+aur/pkg/
+aur/*.pkg.tar.*
+aur/*.tar.gz
+aur/*.tar.xz
+aur/*.tar.zst
+.ci-build/
+.ci-cache/
+ci-out/

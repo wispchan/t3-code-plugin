@@ -1,0 +1,254 @@
+name: Sync Upstream No-Telemetry & Build Plugin Package
+
+on:
+  repository_dispatch:
+    types: [upstream-push]
+  schedule:
+    # Daily at 05:00 UTC (13:00 CST), one hour after t3-code-no-telemetry check
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Optional upstream T3 Code ref (empty = match latest t3-code-no-telemetry release)'
+        required: false
+        default: ''
+      no_telemetry_tag:
+        description: 'Optional t3-code-no-telemetry release tag (empty = latest)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  issues: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: update-check
+  cancel-in-progress: false
+
+jobs:
+  check-update:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
+      tag: ${{ steps.export.outputs.tag }}
+    steps:
+      - name: Install Arch packaging and verification tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git namcap python curl
+
+      - name: Checkout dev branch
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Configure non-root builder for makepkg
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder || true
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Resolve latest t3-code-no-telemetry release
+        id: target
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_NT_TAG: ${{ inputs.no_telemetry_tag }}
+        run: |
+          set -euo pipefail
+          current_ver="$(grep -E '^pkgver=' aur/PKGBUILD 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "'\"")" || current_ver=""
+          current_nt_tag="$(cat .upstream-nt-tag 2>/dev/null || true)"
+          echo "current_ver=${current_ver}" >> "$GITHUB_OUTPUT"
+
+          python3 - <<'PY' > /tmp/nt-release.json
+          import os, sys, json
+          sys.path.insert(0, os.getcwd())
+          from t3clean.upstream_patches import fetch_no_telemetry_release_bundle
+          tag = os.environ.get("INPUT_NT_TAG", "").strip() or None
+          bundle = fetch_no_telemetry_release_bundle(tag=tag)
+          print(json.dumps({
+              "tag": bundle.tag,
+              "pkgver": bundle.pkgver,
+              "upstream_ref": bundle.upstream_ref,
+              "origin": bundle.origin,
+          }))
+          PY
+
+          nt_tag="$(python3 -c 'import json; print(json.load(open("/tmp/nt-release.json"))["tag"] or "")')"
+          nt_ver="$(python3 -c 'import json; print(json.load(open("/tmp/nt-release.json"))["pkgver"] or "")')"
+          nt_ref="$(python3 -c 'import json; print(json.load(open("/tmp/nt-release.json"))["upstream_ref"] or "")')"
+          target_ref="${INPUT_REF:-${nt_ref}}"
+          target_ver="${target_ref#v}"
+
+          echo "nt_tag=${nt_tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${target_ref}" >> "$GITHUB_OUTPUT"
+          echo "version=${target_ver}" >> "$GITHUB_OUTPUT"
+
+          if [[ -z "${INPUT_REF:-}" && -z "${INPUT_NT_TAG:-}" && "${target_ver}" == "${current_ver}" && "${nt_tag}" == "${current_nt_tag}" ]]; then
+            echo "==> Already up to date at v${current_ver} (${nt_tag})."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "==> Updating: v${current_ver:-none} (${current_nt_tag:-none}) -> ${target_ref} (${nt_tag})"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Regenerate AUR patches, PKGBUILD, .SRCINFO and verify
+        id: export
+        if: steps.target.outputs.should_run == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          TARGET_REF: ${{ steps.target.outputs.ref }}
+          NT_TAG: ${{ steps.target.outputs.nt_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          log_file="/tmp/update-check-error.log"
+          : > "${log_file}"
+
+          run_step() {
+            local desc="$1"
+            shift
+            echo "==> ${desc}"
+            if ! "$@" 2>&1 | tee -a "${log_file}"; then
+              echo "STEP_FAILED: ${desc}" >> "${log_file}"
+              return 1
+            fi
+          }
+
+          export_args=(--out aur --ref "${TARGET_REF}" --pkgrel 1 --json)
+          [[ -n "${NT_TAG:-}" ]] && export_args+=(--no-telemetry-tag "${NT_TAG}")
+
+          echo "==> Exporting AUR recipe for ${TARGET_REF} (no-telemetry: ${NT_TAG:-latest})"
+          if ! python3 ./t3clean.py export-aur "${export_args[@]}" > /tmp/export-aur.json 2>> "${log_file}"; then
+            cat /tmp/export-aur.json >> "${log_file}" 2>/dev/null || true
+            cat "${log_file}" >&2
+            exit 1
+          fi
+
+          if [[ -n "${NT_TAG:-}" ]]; then
+            printf '%s\n' "${NT_TAG}" > .upstream-nt-tag
+          fi
+
+          if [[ "${TARGET_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            python3 - "${TARGET_REF}" <<'PY'
+          import pathlib, re, sys
+          target_ref = sys.argv[1]
+          init_path = pathlib.Path("t3clean/__init__.py")
+          text = init_path.read_text(encoding="utf-8")
+          updated, count = re.subn(
+              r'^DEFAULT_REF\s*=\s*"[^"]+"',
+              f'DEFAULT_REF = "{target_ref}"',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update DEFAULT_REF in t3clean/__init__.py")
+          init_path.write_text(updated, encoding="utf-8")
+          PY
+          fi
+
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          run_step "Run unit test suite" \
+            su -w GITHUB_WORKSPACE builder -c 'export HOME=/home/builder && cd "$GITHUB_WORKSPACE" && python3 -W error::SyntaxWarning -m unittest discover -s tests -v'
+          run_step "Check PKGBUILD bash syntax" bash -n aur/PKGBUILD
+          run_step "Verify .SRCINFO matches makepkg --printsrcinfo" \
+            su -w GITHUB_WORKSPACE builder -c 'cd "$GITHUB_WORKSPACE/aur" && diff -u .SRCINFO <(makepkg --printsrcinfo)'
+          run_step "Run namcap on aur/PKGBUILD" namcap aur/PKGBUILD
+
+          pkgver="$(python3 -c 'import json; print(json.load(open("/tmp/export-aur.json"))["pkgver"])')"
+          pkgrel="$(python3 -c 'import json; print(json.load(open("/tmp/export-aur.json"))["pkgrel"])')"
+          echo "tag=v${pkgver}-${pkgrel}" >> "$GITHUB_OUTPUT"
+
+      - name: Report patch failure via deduplicated GitHub Issue
+        if: steps.target.outputs.should_run == 'true' && steps.export.outcome == 'failure'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET_REF: ${{ steps.target.outputs.ref }}
+          NT_TAG: ${{ steps.target.outputs.nt_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          target_ref = os.environ["TARGET_REF"]
+          nt_tag = os.environ.get("NT_TAG", "")
+          run_url = os.environ["RUN_URL"]
+          title = f"[{target_ref}] Automated plugin loader patch failed"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "t3-code-plugin-bot",
+          }
+          list_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100",
+              headers=headers,
+          )
+          with urllib.request.urlopen(list_req, timeout=30) as resp:
+              open_issues = json.loads(resp.read().decode("utf-8"))
+          if any(issue.get("title") == title for issue in open_issues):
+              print(f"Open failure issue already exists for {target_ref}; skipping duplicate.")
+              raise SystemExit(0)
+
+          log_path = pathlib.Path("/tmp/update-check-error.log")
+          raw_log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+          tail = "\n".join(raw_log.splitlines()[-60:]).strip() or "(see workflow logs)"
+          body = (
+              f"Automated update check for **{target_ref}** (no-telemetry `{nt_tag}`) failed.\n\n"
+              f"Workflow run: {run_url}\n\n"
+              f"### Error tail\n```text\n{tail}\n```\n\n"
+              f"### Reproduce locally\n```bash\n"
+              f"./t3clean.py export-aur --out aur --ref {target_ref}\n"
+              f"```\n"
+          )
+          payload = json.dumps({"title": title, "body": body, "assignees": ["wispchan"]}).encode("utf-8")
+          create_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues",
+              data=payload,
+              headers={**headers, "Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(create_req, timeout=30) as resp:
+              created = json.loads(resp.read().decode("utf-8"))
+              print(f"Created failure issue: {created.get('html_url')}")
+          PY
+          exit 1
+
+      - name: Auto-commit and push verified update to dev
+        id: push
+        if: steps.target.outputs.should_run == 'true' && steps.export.outcome == 'success'
+        shell: bash
+        env:
+          TARGET_REF: ${{ steps.target.outputs.ref }}
+          NT_TAG: ${{ steps.target.outputs.nt_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add aur t3clean/__init__.py .upstream-nt-tag
+          if git diff --cached --quiet; then
+            echo "==> No changes to commit."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "chore(aur): update t3-code-plugin to ${TARGET_REF} (from ${NT_TAG:-latest})"
+          git push origin HEAD:dev
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+  # GITHUB_TOKEN pushes do not trigger on:push workflows, so chain sync-master -> build directly.
+  sync-and-build:
+    needs: check-update
+    if: needs.check-update.outputs.pushed == 'true'
+    uses: ./.github/workflows/sync-master.yml
+    secrets: inherit

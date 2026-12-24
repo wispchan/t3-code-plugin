@@ -1,0 +1,300 @@
+name: Build & Publish Arch Package
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Frozen recipe release tag on master (defaults to latest master PKGBUILD)'
+        required: false
+        type: string
+        default: ''
+      force_publish:
+        description: 'Rebuild and overwrite assets even if already published'
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional recipe tag to build (e.g. v0.1.17-1; empty = latest master)'
+        required: false
+        type: string
+        default: ''
+      force_publish:
+        description: 'Rebuild and overwrite assets even if already published'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: build-arch-pkg
+  cancel-in-progress: false
+
+jobs:
+  build-x86_64:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    outputs:
+      built: ${{ steps.meta.outputs.should_build }}
+      pkgver: ${{ steps.meta.outputs.pkgver }}
+      pkgrel: ${{ steps.meta.outputs.pkgrel }}
+      tag: ${{ steps.meta.outputs.tag }}
+      pkg_filename: ${{ steps.meta.outputs.pkg_filename }}
+      update_pacman_repo: ${{ steps.meta.outputs.update_pacman_repo }}
+    steps:
+      - name: Install Arch build tooling
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git github-cli namcap python sudo
+
+      - name: Checkout recipe ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || 'master' }}
+          fetch-depth: 0
+
+      - name: Resolve recipe metadata and check existing release assets
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE_PUBLISH: ${{ inputs.force_publish }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+          if [[ ! -f PKGBUILD || ! -f .SRCINFO ]]; then
+            echo "ERROR: Expected flat AUR recipe files (PKGBUILD, .SRCINFO) at repo root." >&2
+            exit 1
+          fi
+
+          pkgver="$(grep -E '^pkgver=' PKGBUILD | head -n 1 | cut -d= -f2- | tr -d "'\"")"
+          pkgrel="$(grep -E '^pkgrel=' PKGBUILD | head -n 1 | cut -d= -f2- | tr -d "'\"")"
+          tag="v${pkgver}-${pkgrel}"
+          pkg_filename="t3-code-plugin-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst"
+
+          update_pacman_repo="true"
+          if [[ -n "${INPUT_TAG}" ]]; then
+            git fetch origin +refs/heads/master:refs/remotes/origin/master
+            master_pkgver="$(git show origin/master:PKGBUILD | grep -E '^pkgver=' | head -n 1 | cut -d= -f2- | tr -d "'\"")"
+            master_pkgrel="$(git show origin/master:PKGBUILD | grep -E '^pkgrel=' | head -n 1 | cut -d= -f2- | tr -d "'\"")"
+            master_tag="v${master_pkgver}-${master_pkgrel}"
+            if [[ "${tag}" != "${master_tag}" ]]; then
+              update_pacman_repo="false"
+            fi
+          fi
+
+          should_build="true"
+          if [[ "${FORCE_PUBLISH}" != "true" ]]; then
+            has_versioned="false"
+            if gh release view "${tag}" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "${pkg_filename}"; then
+              has_versioned="true"
+            fi
+            has_repo="true"
+            if [[ "${update_pacman_repo}" == "true" ]]; then
+              has_repo="false"
+              if gh release view "pacman-repo" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "${pkg_filename}"; then
+                has_repo="true"
+              fi
+            fi
+            if [[ "${has_versioned}" == "true" && "${has_repo}" == "true" ]]; then
+              echo "==> ${pkg_filename} is already published; skipping build."
+              should_build="false"
+            fi
+          fi
+
+          {
+            echo "pkgver=${pkgver}"
+            echo "pkgrel=${pkgrel}"
+            echo "tag=${tag}"
+            echo "pkg_filename=${pkg_filename}"
+            echo "update_pacman_repo=${update_pacman_repo}"
+            echo "should_build=${should_build}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore build cache
+        if: steps.meta.outputs.should_build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: .ci-cache
+          key: arch-build-x86_64-${{ steps.meta.outputs.pkgver }}-${{ hashFiles('PKGBUILD') }}
+          restore-keys: |
+            arch-build-x86_64-${{ steps.meta.outputs.pkgver }}-
+            arch-build-x86_64-
+
+      - name: Build x86_64 package with makepkg and generate pacman repo DB
+        if: steps.meta.outputs.should_build == 'true'
+        shell: bash
+        env:
+          PKG_FILENAME: ${{ steps.meta.outputs.pkg_filename }}
+        run: |
+          set -euo pipefail
+          useradd -m builder || true
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+
+          build_dir="${GITHUB_WORKSPACE}/.ci-build"
+          cache_dir="${GITHUB_WORKSPACE}/.ci-cache"
+          out_dir="${GITHUB_WORKSPACE}/ci-out"
+          rm -rf "${build_dir}" "${out_dir}"
+          mkdir -p "${build_dir}" "${cache_dir}" "${out_dir}"
+
+          for f in PKGBUILD .SRCINFO 0001-strip-telemetry.patch 0002-linux-build-compat.patch 0003-plugin-loader.patch LICENSE; do
+            cp "./${f}" "${build_dir}/${f}"
+          done
+
+          chown -R builder:builder "${build_dir}" "${cache_dir}" "${out_dir}"
+
+          runuser -u builder -- env \
+            HOME=/home/builder \
+            T3CLEAN_CACHE_DIR="${cache_dir}" \
+            PKGEXT='.pkg.tar.zst' \
+            PACKAGER='t3-code-plugin CI <actions@github.com>' \
+            bash -euo pipefail -c 'cd "$1" && makepkg -s --noconfirm' _ "${build_dir}"
+
+          built_pkg="${build_dir}/${PKG_FILENAME}"
+          if [[ ! -f "${built_pkg}" ]]; then
+            echo "ERROR: Expected built package '${built_pkg}' not found." >&2
+            ls -la "${build_dir}" >&2
+            exit 1
+          fi
+
+          namcap "${built_pkg}" || true
+
+          cp "${built_pkg}" "${out_dir}/${PKG_FILENAME}"
+          (
+            cd "${out_dir}"
+            sha256sum "${PKG_FILENAME}" > "${PKG_FILENAME}.sha256"
+            repo_name="t3-code-plugin-x86_64"
+            repo-add "${repo_name}.db.tar.gz" "${PKG_FILENAME}"
+            rm -f "${repo_name}.db" "${repo_name}.files"
+            mv "${repo_name}.db.tar.gz" "${repo_name}.db"
+            mv "${repo_name}.files.tar.gz" "${repo_name}.files"
+            rm -f "${repo_name}.db.tar.gz.old" "${repo_name}.files.tar.gz.old"
+            ls -lh
+          )
+
+          rm -rf "${cache_dir}/xdg"
+
+      - name: Upload built package and pacman DB artifact
+        if: steps.meta.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: arch-pkg-x86_64
+          path: ci-out/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build-x86_64
+    if: needs.build-x86_64.outputs.built == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: arch-pkg-x86_64
+          path: dist
+
+      - name: Attest build provenance for package
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/${{ needs.build-x86_64.outputs.pkg_filename }}
+
+      - name: Attach package to versioned GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-x86_64.outputs.tag }}
+          PKGVER: ${{ needs.build-x86_64.outputs.pkgver }}
+          PKGREL: ${{ needs.build-x86_64.outputs.pkgrel }}
+          PKG_FILENAME: ${{ needs.build-x86_64.outputs.pkg_filename }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --target master \
+              --title "t3-code-plugin ${TAG} (Upstream v${PKGVER})" \
+              --notes "Prebuilt Arch Linux package for **T3 Code v${PKGVER}** (de-telemetrized + plugin loader, \`pkgrel=${PKGREL}\`)."
+          fi
+          gh release upload "${TAG}" \
+            "dist/${PKG_FILENAME}" \
+            "dist/${PKG_FILENAME}.sha256" \
+            --clobber
+
+      - name: Publish rolling pacman-repo GitHub Release
+        if: needs.build-x86_64.outputs.update_pacman_repo == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-x86_64.outputs.tag }}
+          PKGVER: ${{ needs.build-x86_64.outputs.pkgver }}
+          PKGREL: ${{ needs.build-x86_64.outputs.pkgrel }}
+          PKG_FILENAME: ${{ needs.build-x86_64.outputs.pkg_filename }}
+        run: |
+          set -euo pipefail
+          repo_tag="pacman-repo"
+          repo_name="t3-code-plugin-x86_64"
+          pkg_sha="$(awk '{print $1}' "dist/${PKG_FILENAME}.sha256")"
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          cat > "${notes_file}" <<EOF
+          Prebuilt Arch Linux / CachyOS \`pacman\` repository for **t3-code-plugin** (\`x86_64\`).
+
+          - Current version: **${PKGVER}-${PKGREL}** (recipe release: [\`${TAG}\`](https://github.com/${REPO}/releases/tag/${TAG}))
+          - Replaces: \`t3-code-no-telemetry\` (swap back anytime via \`sudo pacman -S t3-code-no-telemetry/t3-code-no-telemetry\`)
+          - Package SHA-256: \`${pkg_sha}\`
+
+          ### Configure pacman (\`/etc/pacman.conf\`)
+
+          \`\`\`ini
+          [${repo_name}]
+          SigLevel = Never
+          Server = https://github.com/${REPO}/releases/download/${repo_tag}
+          \`\`\`
+
+          \`\`\`bash
+          sudo pacman -Syu t3-code-plugin
+          \`\`\`
+          EOF
+
+          if ! gh release view "${repo_tag}" >/dev/null 2>&1; then
+            gh release create "${repo_tag}" \
+              --target master \
+              --latest=false \
+              --title "Pacman Repository (x86_64)" \
+              --notes-file "${notes_file}"
+          fi
+
+          stale_pkgs=()
+          while IFS= read -r asset_name; do
+            [[ -n "${asset_name}" ]] || continue
+            if [[ "${asset_name}" == t3-code-plugin-*.pkg.tar.zst && "${asset_name}" != "${PKG_FILENAME}" ]]; then
+              stale_pkgs+=("${asset_name}")
+            fi
+          done < <(gh release view "${repo_tag}" --json assets --jq '.assets[].name')
+
+          gh release upload "${repo_tag}" "dist/${PKG_FILENAME}" --clobber
+          gh release upload "${repo_tag}" \
+            "dist/${repo_name}.db" \
+            "dist/${repo_name}.files" \
+            --clobber
+          gh release edit "${repo_tag}" \
+            --latest=false \
+            --notes-file "${notes_file}"
+
+          for old_pkg in "${stale_pkgs[@]}"; do
+            gh release delete-asset "${repo_tag}" "${old_pkg}" --yes || true
+          done
