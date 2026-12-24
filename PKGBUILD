@@ -3,7 +3,7 @@
 
 pkgname=t3-code-plugin
 pkgver=0.1.17
-pkgrel=1
+pkgrel=2
 pkgdesc='T3 Code desktop application built from source with telemetry stripped and a minimal plugin loader host'
 arch=('x86_64' 'aarch64')
 url='https://github.com/pingdotgg/t3code'
@@ -63,13 +63,7 @@ makedepends=(
 optdepends=(
   'openai-codex: use the system-installed Codex CLI'
 )
-# Replaces t3-code-no-telemetry seamlessly so pacman can swap back anytime.
-provides=(
-  't3-code-no-telemetry'
-)
-conflicts=(
-  't3-code-no-telemetry'
-)
+# Coexists cleanly with t3-code-no-telemetry and t3code-bin (no conflicts/provides overlap; shares ~/.t3).
 
 source=(
   "t3code-v0.1.17.tar.gz::https://github.com/pingdotgg/t3code/archive/refs/tags/v0.1.17.tar.gz"
@@ -394,8 +388,6 @@ fi
 
 exec /usr/lib/t3-code-plugin/t3code "${extra_flags[@]}" "$@"
 EOF
-
-  ln -s "${pkgname}" "${pkgdir}/usr/bin/t3-code-no-telemetry"
 
   install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/${pkgname}.desktop" <<'EOF'
 [Desktop Entry]

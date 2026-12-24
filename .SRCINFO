@@ -1,7 +1,7 @@
 pkgbase = t3-code-plugin
 	pkgdesc = T3 Code desktop application built from source with telemetry stripped and a minimal plugin loader host
 	pkgver = 0.1.17
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/pingdotgg/t3code
 	arch = x86_64
 	arch = aarch64
@@ -46,8 +46,6 @@ pkgbase = t3-code-plugin
 	depends = systemd-libs
 	depends = xdg-utils
 	optdepends = openai-codex: use the system-installed Codex CLI
-	provides = t3-code-no-telemetry
-	conflicts = t3-code-no-telemetry
 	options = !strip
 	options = !debug
 	source = t3code-v0.1.17.tar.gz::https://github.com/pingdotgg/t3code/archive/refs/tags/v0.1.17.tar.gz
