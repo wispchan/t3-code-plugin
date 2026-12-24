@@ -254,7 +254,7 @@ jobs:
           Prebuilt Arch Linux / CachyOS \`pacman\` repository for **t3-code-plugin** (\`x86_64\`).
 
           - Current version: **${PKGVER}-${PKGREL}** (recipe release: [\`${TAG}\`](https://github.com/${REPO}/releases/tag/${TAG}))
-          - Replaces: \`t3-code-no-telemetry\` (swap back anytime via \`sudo pacman -S t3-code-no-telemetry/t3-code-no-telemetry\`)
+          - Coexists with: \`t3-code-no-telemetry\` and \`t3code-bin\` (shares \`~/.t3\` data; run one desktop instance at a time)
           - Package SHA-256: \`${pkg_sha}\`
 
           ### Configure pacman (\`/etc/pacman.conf\`)

@@ -62,8 +62,10 @@ jobs:
         run: |
           set -euo pipefail
           current_ver="$(grep -E '^pkgver=' aur/PKGBUILD 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "'\"")" || current_ver=""
+          current_pkgrel="$(grep -E '^pkgrel=' aur/PKGBUILD 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d "'\"")" || current_pkgrel="0"
           current_nt_tag="$(cat .upstream-nt-tag 2>/dev/null || true)"
           echo "current_ver=${current_ver}" >> "$GITHUB_OUTPUT"
+          echo "current_pkgrel=${current_pkgrel}" >> "$GITHUB_OUTPUT"
 
           python3 - <<'PY' > /tmp/nt-release.json
           import os, sys, json
@@ -105,6 +107,8 @@ jobs:
         env:
           TARGET_REF: ${{ steps.target.outputs.ref }}
           NT_TAG: ${{ steps.target.outputs.nt_tag }}
+          CURRENT_VER: ${{ steps.target.outputs.current_ver }}
+          CURRENT_PKGREL: ${{ steps.target.outputs.current_pkgrel }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -121,7 +125,11 @@ jobs:
             fi
           }
 
-          export_args=(--out aur --ref "${TARGET_REF}" --pkgrel 1 --json)
+          next_pkgrel=1
+          if [[ "${TARGET_REF#v}" == "${CURRENT_VER:-}" && "${CURRENT_PKGREL:-0}" =~ ^[0-9]+$ ]]; then
+            next_pkgrel=$(( CURRENT_PKGREL + 1 ))
+          fi
+          export_args=(--out aur --ref "${TARGET_REF}" --pkgrel "${next_pkgrel}" --json)
           [[ -n "${NT_TAG:-}" ]] && export_args+=(--no-telemetry-tag "${NT_TAG}")
 
           echo "==> Exporting AUR recipe for ${TARGET_REF} (no-telemetry: ${NT_TAG:-latest})"

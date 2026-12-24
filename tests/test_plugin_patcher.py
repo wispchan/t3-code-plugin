@@ -205,11 +205,11 @@ class PluginPatcherFixtureTests(unittest.TestCase):
             with self.assertRaises(PatchAnchorNotFoundError):
                 generate_plugin_patch(root)
 
-    def test_srcinfo_declares_provides_and_conflicts(self) -> None:
+    def test_srcinfo_coexists_without_provides_or_conflicts(self) -> None:
         rendered = _render_srcinfo(
             upstream_ref="v0.1.17",
             pkgver="0.1.17",
-            pkgrel=1,
+            pkgrel=2,
             sha_source="a" * 64,
             patch_checksums=[
                 ("0001-strip-telemetry.patch", "b" * 64),
@@ -218,8 +218,8 @@ class PluginPatcherFixtureTests(unittest.TestCase):
             ],
         )
         self.assertIn("pkgbase = t3-code-plugin", rendered)
-        self.assertIn("\tprovides = t3-code-no-telemetry", rendered)
-        self.assertIn("\tconflicts = t3-code-no-telemetry", rendered)
+        self.assertNotIn("\tprovides =", rendered)
+        self.assertNotIn("\tconflicts =", rendered)
         self.assertIn("\tsource = 0003-plugin-loader.patch", rendered)
         self.assertNotIn("SKIP", rendered)
 

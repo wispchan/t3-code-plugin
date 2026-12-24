@@ -4,7 +4,7 @@
 
 - 复用 [`t3-code-no-telemetry`](https://github.com/wispchan/t3-code-no-telemetry) 发布的 `0001-strip-telemetry.patch` 与 `0002-linux-build-compat.patch`（不重复维护去遥测逻辑）。
 - 在此之上叠加 `0003-plugin-loader.patch`，提供兼容官方 `plugin.json`（`apiVersion: 1`）核心子集的前后端双端插件宿主（以及 `Settings -> 插件` 管理页）。
-- 生成的 Arch 包 `t3-code-plugin` 声明 `provides=('t3-code-no-telemetry')` 与 `conflicts=('t3-code-no-telemetry')`，保留 `/usr/bin/t3-code-no-telemetry` 兼容软链；如果某次插件宿主出现问题，可随时切回 `t3-code-no-telemetry`。
+- 生成的 Arch 包 `t3-code-plugin` 与 `t3-code-no-telemetry` 双包并存（安装为 `/usr/bin/t3-code-plugin` / `T3 Code (Plugin)`，不替换原包，共享 `~/.t3` 数据与插件目录；由于 Electron 单实例锁，同一时间仅运行其中一个桌面窗口）。
 
 ## 链式 CI 工作流
 

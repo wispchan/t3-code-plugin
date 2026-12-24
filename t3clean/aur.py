@@ -2,7 +2,7 @@
 
 Generates a clean, auditable flat AUR directory ready to sync to an orphan
 ``master`` branch:
-- PKGBUILD (pkgname=t3-code-plugin, provides/conflicts=('t3-code-no-telemetry'))
+- PKGBUILD (pkgname=t3-code-plugin, coexists alongside t3-code-no-telemetry and t3code-bin)
 - .SRCINFO (exact match for ``makepkg --printsrcinfo``)
 - 0001-strip-telemetry.patch (fetched from t3-code-no-telemetry)
 - 0002-linux-build-compat.patch (fetched from t3-code-no-telemetry)
@@ -95,8 +95,8 @@ ARCH_OPTDEPENDS: tuple[str, ...] = (
     "openai-codex: use the system-installed Codex CLI",
 )
 
-ARCH_PROVIDES: tuple[str, ...] = ("t3-code-no-telemetry",)
-ARCH_CONFLICTS: tuple[str, ...] = ("t3-code-no-telemetry",)
+ARCH_PROVIDES: tuple[str, ...] = ()
+ARCH_CONFLICTS: tuple[str, ...] = ()
 ARCH_OPTIONS: tuple[str, ...] = ("!strip", "!debug")
 
 AUR_GITIGNORE_CONTENT = """\
@@ -423,8 +423,18 @@ def _render_flat_pkgbuild(
     depends_block = _format_bash_array("depends", ARCH_DEPENDS)
     makedepends_block = _format_bash_array("makedepends", ARCH_MAKEDEPENDS)
     optdepends_block = _format_bash_array("optdepends", ARCH_OPTDEPENDS)
-    provides_block = _format_bash_array("provides", ARCH_PROVIDES)
-    conflicts_block = _format_bash_array("conflicts", ARCH_CONFLICTS)
+    if ARCH_PROVIDES or ARCH_CONFLICTS:
+        overlap_parts = ["# Replaces t3-code-no-telemetry seamlessly so pacman can swap back anytime."]
+        if ARCH_PROVIDES:
+            overlap_parts.append(_format_bash_array("provides", ARCH_PROVIDES))
+        if ARCH_CONFLICTS:
+            overlap_parts.append(_format_bash_array("conflicts", ARCH_CONFLICTS))
+        overlap_block = "\n".join(overlap_parts)
+    else:
+        overlap_block = (
+            "# Coexists cleanly with t3-code-no-telemetry and t3code-bin "
+            "(no conflicts/provides overlap; shares ~/.t3)."
+        )
     options_str = " ".join(f"'{opt}'" for opt in ARCH_OPTIONS)
 
     source_entries = [f'  "{archive_name}::{archive_url}"']
@@ -462,9 +472,7 @@ _jobs="${{T3CLEAN_JOBS:-}}"
 # _vp_version (avoids outdated AUR vite-plus-bin, 2.x breaks, and rustup conflicts).
 {makedepends_block}
 {optdepends_block}
-# Replaces t3-code-no-telemetry seamlessly so pacman can swap back anytime.
-{provides_block}
-{conflicts_block}
+{overlap_block}
 
 source=(
 {source_block}
@@ -665,8 +673,6 @@ fi
 
 exec /usr/lib/t3-code-plugin/t3code "${{extra_flags[@]}}" "$@"
 EOF
-
-  ln -s "${{pkgname}}" "${{pkgdir}}/usr/bin/t3-code-no-telemetry"
 
   install -Dm644 /dev/stdin "${{pkgdir}}/usr/share/applications/${{pkgname}}.desktop" <<'EOF'
 [Desktop Entry]
