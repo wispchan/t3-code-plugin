@@ -340,6 +340,7 @@ jobs:
           T3CODE_GLIBC_BUILD_CEILING: "2.39"
         run: |
           set -euo pipefail
+          unset GITHUB_REPOSITORY T3CODE_DESKTOP_UPDATE_REPOSITORY T3CODE_TELEMETRY_KEY T3CODE_TELEMETRY_HOST CSC_LINK CSC_KEY_PASSWORD
           vp install --frozen-lockfile
           node scripts/update-release-package-versions.ts "${BUILD_VERSION}"
           vp run build:desktop
@@ -376,6 +377,7 @@ jobs:
           T3CODE_TELEMETRY_CHANNEL: "dev"
         run: |
           set -euo pipefail
+          unset GITHUB_REPOSITORY T3CODE_DESKTOP_UPDATE_REPOSITORY T3CODE_TELEMETRY_KEY T3CODE_TELEMETRY_HOST CSC_LINK CSC_KEY_PASSWORD
           node scripts/apply-web-brand-assets.ts production apps/server/dist/client
           node apps/server/scripts/cli.ts build-exe --verbose
           mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-x64"
@@ -416,6 +418,7 @@ jobs:
           T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS: "true"
         run: |
           set -euo pipefail
+          unset GITHUB_REPOSITORY T3CODE_DESKTOP_UPDATE_REPOSITORY T3CODE_TELEMETRY_KEY T3CODE_TELEMETRY_HOST CSC_LINK CSC_KEY_PASSWORD
           node scripts/build-desktop-artifact.ts \
             --platform linux \
             --target dir \
@@ -583,6 +586,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           set -euo pipefail
+          unset GITHUB_REPOSITORY T3CODE_DESKTOP_UPDATE_REPOSITORY T3CODE_TELEMETRY_KEY T3CODE_TELEMETRY_HOST CSC_LINK CSC_KEY_PASSWORD
           client=apps/server/dist/client
           if [[ -f "$client/vite-manifest.release.json" ]]; then
             mkdir -p "$client/.vite"
