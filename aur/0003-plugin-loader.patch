@@ -99,7 +99,7 @@ diff --git a/apps/server/src/plugins/PluginLoader.ts b/apps/server/src/plugins/P
 new file mode 100644
 --- /dev/null
 +++ b/apps/server/src/plugins/PluginLoader.ts
-@@ -0,0 +1,1194 @@
+@@ -0,0 +1,2177 @@
 +// @t3-plugin-loader-patched
 +// oxlint-disable effecttsgo/node-builtin-import -- Plugin loader manages local disk plugin dirs and dynamic ESM imports.
 +import * as NodeCrypto from "node:crypto";
@@ -108,6 +108,7 @@ new file mode 100644
 +import * as NodeModule from "node:module";
 +import * as NodePath from "node:path";
 +import * as NodeURL from "node:url";
++import * as NodeZlib from "node:zlib";
 +
 +import {
 +  AuthOrchestrationReadScope,
@@ -141,6 +142,19 @@ new file mode 100644
 +const NATIVE_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 +const ENTRY_PATH_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\u0000?#:]+$/;
 +const ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] as const;
++const MAX_BUNDLE_FILES = 100;
++const MAX_BUNDLE_BYTES = 5 * 1024 * 1024;
++const MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024;
++const BUNDLE_SKIP_NAMES = new Set([
++  ".git",
++  "node_modules",
++  ".cache",
++  ".DS_Store",
++  "__MACOSX",
++  "tests",
++  "__tests__",
++]);
++const BUNDLE_TEST_FILE_RE = /\.test\.(?:[cm]?js|tsx?|jsx)$/;
 +
 +const MIME_BY_EXT: Readonly<Record<string, string>> = {
 +  ".js": "text/javascript; charset=utf-8",
@@ -233,6 +247,7 @@ new file mode 100644
 +  readonly manifest: PluginManifest;
 +  readonly installKind: "symlink" | "directory";
 +  readonly symlinkTarget: string | null;
++  readonly contentHash: string;
 +  readonly revision: number;
 +  readonly enabled: boolean;
 +  status: "active" | "disabled" | "error";
@@ -403,6 +418,671 @@ new file mode 100644
 +  }
 +}
 +
++function normalizeRelativePosix(rawPath: string): string {
++  const cleaned = rawPath.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
++  return cleaned.replace(/^\/+/, "");
++}
++
++function appendQueryToSpecifier(specifier: string, querySuffix: string): string {
++  if (!querySuffix || (!specifier.startsWith("./") && !specifier.startsWith("../"))) {
++    return specifier;
++  }
++  const hashIndex = specifier.indexOf("#");
++  const base = hashIndex >= 0 ? specifier.slice(0, hashIndex) : specifier;
++  const fragment = hashIndex >= 0 ? specifier.slice(hashIndex) : "";
++  const sep = base.includes("?") ? "&" : "?";
++  return `${base}${sep}${querySuffix}${fragment}`;
++}
++
++/**
++ * Propagates `rev`/`t`/`wsTicket` query parameters onto relative ESM import/export specifiers
++ * so nested relative web modules work cleanly under both wsTicket auth (Electron) and hot reload.
++ */
++function rewriteRelativeEsmSpecifiers(code: string, querySuffix: string): string {
++  if (!querySuffix) return code;
++  let out = "";
++  let i = 0;
++  const len = code.length;
++  let lastWord = "";
++  let prevCharWasDot = false;
++  let afterImportParen = false;
++
++  const isIdentStart = (ch: string) => /[A-Za-z_$]/.test(ch);
++  const isIdentPart = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
++
++  while (i < len) {
++    const ch = code[i]!;
++    const next = i + 1 < len ? code[i + 1]! : "";
++
++    // Line comment
++    if (ch === "/" && next === "/") {
++      const start = i;
++      i += 2;
++      while (i < len && code[i] !== "\n") i += 1;
++      out += code.slice(start, i);
++      continue;
++    }
++
++    // Block comment
++    if (ch === "/" && next === "*") {
++      const start = i;
++      i += 2;
++      while (i + 1 < len && !(code[i] === "*" && code[i + 1] === "/")) i += 1;
++      i = Math.min(len, i + 2);
++      out += code.slice(start, i);
++      continue;
++    }
++
++    // Whitespace preserves preceding keyword state
++    if (/\s/.test(ch)) {
++      out += ch;
++      i += 1;
++      continue;
++    }
++
++    // Template literal (emit verbatim without rewriting inside)
++    if (ch === "`") {
++      const start = i;
++      i += 1;
++      while (i < len) {
++        if (code[i] === "\\") {
++          i += 2;
++          continue;
++        }
++        if (code[i] === "`") {
++          i += 1;
++          break;
++        }
++        i += 1;
++      }
++      out += code.slice(start, i);
++      lastWord = "";
++      prevCharWasDot = false;
++      afterImportParen = false;
++      continue;
++    }
++
++    // Quoted string literal
++    if (ch === "'" || ch === '"') {
++      const quote = ch;
++      const start = i;
++      i += 1;
++      let hasNewline = false;
++      while (i < len) {
++        if (code[i] === "\\") {
++          i += 2;
++          continue;
++        }
++        if (code[i] === "\n" || code[i] === "\r") {
++          hasNewline = true;
++        }
++        if (code[i] === quote) {
++          i += 1;
++          break;
++        }
++        i += 1;
++      }
++      const rawLiteral = code.slice(start, i);
++      const isModuleContext =
++        !prevCharWasDot &&
++        (lastWord === "from" || lastWord === "import" || afterImportParen);
++      if (isModuleContext && !hasNewline && rawLiteral.length >= 4 && rawLiteral.endsWith(quote)) {
++        const inner = rawLiteral.slice(1, -1);
++        const rewritten = appendQueryToSpecifier(inner, querySuffix);
++        out += `${quote}${rewritten}${quote}`;
++      } else {
++        out += rawLiteral;
++      }
++      lastWord = "";
++      prevCharWasDot = false;
++      afterImportParen = false;
++      continue;
++    }
++
++    // Identifier
++    if (isIdentStart(ch)) {
++      const start = i;
++      i += 1;
++      while (i < len && isIdentPart(code[i]!)) i += 1;
++      const word = code.slice(start, i);
++      out += word;
++      lastWord = prevCharWasDot ? "" : word;
++      prevCharWasDot = false;
++      afterImportParen = false;
++      continue;
++    }
++
++    // Open paren immediately after `import` -> dynamic `import("./...")`
++    if (ch === "(") {
++      out += ch;
++      i += 1;
++      afterImportParen = lastWord === "import" && !prevCharWasDot;
++      lastWord = "";
++      prevCharWasDot = false;
++      continue;
++    }
++
++    if (ch === ".") {
++      out += ch;
++      i += 1;
++      prevCharWasDot = true;
++      lastWord = "";
++      afterImportParen = false;
++      continue;
++    }
++
++    out += ch;
++    i += 1;
++    lastWord = "";
++    prevCharWasDot = false;
++    afterImportParen = false;
++  }
++
++  return out;
++}
++
++interface CollectedBundleFile {
++  readonly path: string;
++  readonly bytes: Buffer;
++}
++
++interface CollectedPluginBundle {
++  readonly files: readonly CollectedBundleFile[];
++  readonly totalBytes: number;
++  readonly contentHash: string;
++}
++
++async function collectPluginBundleFiles(realRoot: string): Promise<CollectedPluginBundle> {
++  const files: CollectedBundleFile[] = [];
++  let totalBytes = 0;
++
++  async function walk(currentDir: string, relPrefix: string): Promise<void> {
++    const entries = await NodeFSP.readdir(currentDir, { withFileTypes: true });
++    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
++    for (const entry of entries) {
++      if (BUNDLE_SKIP_NAMES.has(entry.name)) continue;
++      if (entry.name.startsWith(".") && entry.name !== ".well-known") continue;
++      if (BUNDLE_TEST_FILE_RE.test(entry.name)) continue;
++
++      const absPath = NodePath.join(currentDir, entry.name);
++      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
++      const realEntry = await NodeFSP.realpath(absPath).catch(() => null);
++      if (!realEntry || !isWithinRoot(realRoot, realEntry)) continue;
++      const stat = await NodeFSP.stat(realEntry).catch(() => null);
++      if (!stat) continue;
++
++      if (stat.isDirectory()) {
++        await walk(realEntry, relPath);
++      } else if (stat.isFile()) {
++        if (files.length >= MAX_BUNDLE_FILES) {
++          throw new Error(`Plugin bundle exceeds limit of ${MAX_BUNDLE_FILES} files.`);
++        }
++        totalBytes += stat.size;
++        if (totalBytes > MAX_BUNDLE_BYTES) {
++          throw new Error(
++            `Plugin bundle exceeds maximum size of ${Math.round(MAX_BUNDLE_BYTES / (1024 * 1024))} MiB.`,
++          );
++        }
++        const bytes = await NodeFSP.readFile(realEntry);
++        files.push({ path: relPath, bytes });
++      }
++    }
++  }
++
++  await walk(realRoot, "");
++  const hash = NodeCrypto.createHash("sha256");
++  for (const file of files) {
++    hash.update(file.path, "utf8");
++    hash.update("\0", "utf8");
++    hash.update(file.bytes);
++    hash.update("\0", "utf8");
++  }
++  return {
++    files,
++    totalBytes,
++    contentHash: hash.digest("hex").slice(0, 12),
++  };
++}
++
++async function computePluginContentHash(realRoot: string): Promise<string> {
++  try {
++    const bundle = await collectPluginBundleFiles(realRoot);
++    return bundle.contentHash;
++  } catch {
++    return "oversized";
++  }
++}
++
++function shouldSkipArchivePath(rawPath: string): boolean {
++  const parts = rawPath.split("/").filter(Boolean);
++  if (parts.length === 0) return true;
++  for (const part of parts) {
++    if (BUNDLE_SKIP_NAMES.has(part)) return true;
++    if (part.startsWith(".") && part !== ".well-known") return true;
++  }
++  const fileName = parts[parts.length - 1]!;
++  return BUNDLE_TEST_FILE_RE.test(fileName);
++}
++
++function assertSafeArchiveEntryPath(rawPath: string): string {
++  const cleaned = rawPath.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
++  if (!cleaned || cleaned.startsWith("/") || cleaned.split("/").includes("..")) {
++    throw new Error(`Unsafe archive path: ${JSON.stringify(rawPath)}`);
++  }
++  if (!ENTRY_PATH_RE.test(cleaned)) {
++    throw new Error(`Invalid archive path: ${JSON.stringify(rawPath)}`);
++  }
++  return cleaned;
++}
++
++/** Pure Node ZIP extractor (STORE + DEFLATE via node:zlib) with zip-slip and size limits. */
++function extractZipBuffer(buf: Buffer): CollectedBundleFile[] {
++  let eocdOffset = -1;
++  const minOffset = Math.max(0, buf.length - 65557);
++  for (let i = buf.length - 22; i >= minOffset; i -= 1) {
++    if (buf.readUInt32LE(i) === 0x06054b50) {
++      eocdOffset = i;
++      break;
++    }
++  }
++  if (eocdOffset < 0) {
++    throw new Error("Invalid ZIP archive (missing central directory).");
++  }
++  const entryCount = buf.readUInt16LE(eocdOffset + 10);
++  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
++  let pos = cdOffset;
++  const files: CollectedBundleFile[] = [];
++  let totalBytes = 0;
++
++  for (let idx = 0; idx < entryCount; idx += 1) {
++    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
++      throw new Error("Corrupted ZIP central directory header.");
++    }
++    const compression = buf.readUInt16LE(pos + 10);
++    const compressedSize = buf.readUInt32LE(pos + 20);
++    const uncompressedSize = buf.readUInt32LE(pos + 24);
++    const nameLen = buf.readUInt16LE(pos + 28);
++    const extraLen = buf.readUInt16LE(pos + 30);
++    const commentLen = buf.readUInt16LE(pos + 32);
++    const localHeaderOffset = buf.readUInt32LE(pos + 42);
++    const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
++    pos += 46 + nameLen + extraLen + commentLen;
++
++    if (rawName.endsWith("/")) continue;
++    const relPath = assertSafeArchiveEntryPath(rawName);
++    if (shouldSkipArchivePath(relPath)) continue;
++
++    if (files.length >= MAX_BUNDLE_FILES) {
++      throw new Error(`Archive exceeds maximum of ${MAX_BUNDLE_FILES} files.`);
++    }
++    if (uncompressedSize > MAX_BUNDLE_BYTES || totalBytes + uncompressedSize > MAX_BUNDLE_BYTES) {
++      throw new Error(`Archive exceeds maximum uncompressed size of ${Math.round(MAX_BUNDLE_BYTES / (1024 * 1024))} MiB.`);
++    }
++    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
++      throw new Error(`Corrupted ZIP local header for ${relPath}`);
++    }
++    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
++    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
++    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
++    const compressedSlice = buf.subarray(dataStart, dataStart + compressedSize);
++
++    let data: Buffer;
++    if (compression === 0) {
++      data = Buffer.from(compressedSlice);
++    } else if (compression === 8) {
++      data = NodeZlib.inflateRawSync(compressedSlice, { maxOutputLength: MAX_BUNDLE_BYTES });
++    } else {
++      throw new Error(`Unsupported ZIP compression method ${compression} for ${relPath}`);
++    }
++    totalBytes += data.length;
++    if (totalBytes > MAX_BUNDLE_BYTES) {
++      throw new Error(`Archive exceeds maximum uncompressed size of ${Math.round(MAX_BUNDLE_BYTES / (1024 * 1024))} MiB.`);
++    }
++    files.push({ path: relPath, bytes: data });
++  }
++  return files;
++}
++
++/** Pure Node TAR / TAR.GZ extractor supporting ustar, PAX long paths, and GNU LongLink. */
++function extractTarBuffer(rawBuf: Buffer): CollectedBundleFile[] {
++  const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
++  const tarBuf = isGzip
++    ? NodeZlib.gunzipSync(rawBuf, { maxOutputLength: 24 * 1024 * 1024 })
++    : rawBuf;
++  const files: CollectedBundleFile[] = [];
++  let totalBytes = 0;
++  let offset = 0;
++  let nextLongPath: string | null = null;
++
++  const readStr = (start: number, len: number) => {
++    const slice = tarBuf.subarray(start, start + len);
++    const zero = slice.indexOf(0);
++    return (zero >= 0 ? slice.subarray(0, zero) : slice).toString("utf8");
++  };
++
++  while (offset + 512 <= tarBuf.length) {
++    const header = tarBuf.subarray(offset, offset + 512);
++    let allZero = true;
++    for (let i = 0; i < 512; i += 1) {
++      if (header[i] !== 0) {
++        allZero = false;
++        break;
++      }
++    }
++    if (allZero) break;
++
++    const name = readStr(offset, 100);
++    const sizeText = readStr(offset + 124, 12).trim();
++    const size = sizeText ? Number.parseInt(sizeText, 8) : 0;
++    const typeFlag = String.fromCharCode(tarBuf[offset + 156] ?? 0);
++    const prefix = readStr(offset + 345, 155);
++    if (!Number.isFinite(size) || size < 0) {
++      throw new Error("Invalid TAR entry size.");
++    }
++    const dataStart = offset + 512;
++    const dataEnd = dataStart + size;
++    if (dataEnd > tarBuf.length) {
++      throw new Error("Truncated TAR archive.");
++    }
++    const dataSlice = tarBuf.subarray(dataStart, dataEnd);
++    offset = dataStart + Math.ceil(size / 512) * 512;
++
++    // PAX extended header (`x`) -> parse `path=...`
++    if (typeFlag === "x") {
++      const text = dataSlice.toString("utf8");
++      let p = 0;
++      while (p < text.length) {
++        const sp = text.indexOf(" ", p);
++        if (sp < 0) break;
++        const recLen = Number.parseInt(text.slice(p, sp), 10);
++        if (!Number.isFinite(recLen) || recLen <= 0) break;
++        const record = text.slice(sp + 1, p + recLen).replace(/\n$/, "");
++        if (record.startsWith("path=")) {
++          nextLongPath = record.slice("path=".length);
++        }
++        p += recLen;
++      }
++      continue;
++    }
++    // GNU LongName (`L`)
++    if (typeFlag === "L") {
++      nextLongPath = dataSlice.toString("utf8").replace(/\0+$/, "");
++      continue;
++    }
++    if (typeFlag === "g") {
++      continue;
++    }
++
++    const combinedName = nextLongPath ?? (prefix ? `${prefix}/${name}` : name);
++    nextLongPath = null;
++
++    // Only keep regular files (`0` or `\0`)
++    if (typeFlag !== "0" && typeFlag !== "\0") continue;
++    const relPath = assertSafeArchiveEntryPath(combinedName);
++    if (shouldSkipArchivePath(relPath)) continue;
++
++    if (files.length >= MAX_BUNDLE_FILES) {
++      throw new Error(`Archive exceeds maximum of ${MAX_BUNDLE_FILES} files.`);
++    }
++    totalBytes += size;
++    if (totalBytes > MAX_BUNDLE_BYTES) {
++      throw new Error(`Archive exceeds maximum uncompressed size of ${Math.round(MAX_BUNDLE_BYTES / (1024 * 1024))} MiB.`);
++    }
++    files.push({ path: relPath, bytes: Buffer.from(dataSlice) });
++  }
++  return files;
++}
++
++function extractArchiveBuffer(buf: Buffer): CollectedBundleFile[] {
++  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
++    return extractZipBuffer(buf);
++  }
++  return extractTarBuffer(buf);
++}
++
++async function fetchBufferWithLimit(
++  targetUrl: string,
++  headers: Record<string, string>,
++): Promise<{ readonly bytes: Buffer; readonly finalUrl: string }> {
++  const res = await fetch(targetUrl, {
++    headers: { "user-agent": "t3-code-plugin-host/1", ...headers },
++    redirect: "follow",
++  });
++  if (!res.ok) {
++    throw new Error(`Download failed (${res.status}) for ${targetUrl}`);
++  }
++  const chunks: Buffer[] = [];
++  let total = 0;
++  const reader = res.body?.getReader();
++  if (!reader) {
++    const arr = Buffer.from(await res.arrayBuffer());
++    if (arr.length > MAX_DOWNLOAD_BYTES) {
++      throw new Error(`Downloaded archive exceeds ${Math.round(MAX_DOWNLOAD_BYTES / (1024 * 1024))} MiB limit.`);
++    }
++    return { bytes: arr, finalUrl: res.url || targetUrl };
++  }
++  while (true) {
++    const { done, value } = await reader.read();
++    if (done) break;
++    if (value) {
++      total += value.byteLength;
++      if (total > MAX_DOWNLOAD_BYTES) {
++        await reader.cancel().catch(() => undefined);
++        throw new Error(`Downloaded archive exceeds ${Math.round(MAX_DOWNLOAD_BYTES / (1024 * 1024))} MiB limit.`);
++      }
++      chunks.push(Buffer.from(value));
++    }
++  }
++  return { bytes: Buffer.concat(chunks, total), finalUrl: res.url || targetUrl };
++}
++
++function isAllowedInstallUrl(parsed: URL): boolean {
++  if (parsed.protocol === "https:") return true;
++  if (
++    parsed.protocol === "http:" &&
++    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1")
++  ) {
++    return true;
++  }
++  return false;
++}
++
++async function resolveGitHubReleaseArchive(
++  owner: string,
++  repo: string,
++  tag: string | null,
++  hasSubdir: boolean,
++  ghHeaders: Record<string, string>,
++): Promise<string> {
++  if (!hasSubdir) {
++    const apiUrl = tag
++      ? `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`
++      : `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
++    const res = await fetch(apiUrl, {
++      headers: {
++        accept: "application/vnd.github+json",
++        "user-agent": "t3-code-plugin-host/1",
++        ...ghHeaders,
++      },
++    }).catch(() => null);
++    if (res?.ok) {
++      const rel = (await res.json().catch(() => null)) as {
++        assets?: Array<{ name?: string; browser_download_url?: string }>;
++        tarball_url?: string;
++      } | null;
++      const archiveAsset = rel?.assets?.find(
++        (asset) =>
++          typeof asset.name === "string" &&
++          typeof asset.browser_download_url === "string" &&
++          /\.(?:zip|tar\.gz|tgz)$/i.test(asset.name),
++      );
++      if (archiveAsset?.browser_download_url) {
++        return archiveAsset.browser_download_url;
++      }
++      if (typeof rel?.tarball_url === "string" && rel.tarball_url) {
++        return rel.tarball_url;
++      }
++    }
++  }
++  return tag
++    ? `https://api.github.com/repos/${owner}/${repo}/tarball/${encodeURIComponent(tag)}`
++    : `https://api.github.com/repos/${owner}/${repo}/tarball`;
++}
++
++async function resolveInstallUrlTarget(
++  rawInput: string,
++  explicitSubdir: string,
++): Promise<{ readonly downloadUrl: string; readonly subdir: string; readonly headers: Record<string, string> }> {
++  const trimmed = rawInput.trim();
++  const subdirOverride = normalizeRelativePosix(explicitSubdir);
++  const ghToken = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim();
++  const ghHeaders: Record<string, string> = ghToken ? { authorization: `Bearer ${ghToken}` } : {};
++
++  // Shorthand: `owner/repo` or `owner/repo@ref`
++  const shortMatch = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:@([A-Za-z0-9_./-]+))?$/.exec(trimmed);
++  if (shortMatch) {
++    const owner = shortMatch[1]!;
++    const repo = shortMatch[2]!.replace(/\.git$/i, "");
++    const ref = shortMatch[3] ?? null;
++    const downloadUrl = await resolveGitHubReleaseArchive(
++      owner,
++      repo,
++      ref,
++      Boolean(subdirOverride),
++      ghHeaders,
++    );
++    return { downloadUrl, subdir: subdirOverride, headers: ghHeaders };
++  }
++
++  let parsed: URL;
++  try {
++    parsed = new URL(trimmed);
++  } catch {
++    throw new Error("请输入合法的 HTTPS URL、Release zip/tar.gz 链接或 owner/repo。");
++  }
++  if (!isAllowedInstallUrl(parsed)) {
++    throw new Error("仅支持 https://（或本机 http://127.0.0.1）下载链接。");
++  }
++
++  const host = parsed.hostname.toLowerCase();
++  if (host === "github.com" || host === "www.github.com") {
++    const parts = parsed.pathname.split("/").filter(Boolean);
++    if (parts.length >= 2) {
++      const owner = parts[0]!;
++      const repo = parts[1]!.replace(/\.git$/i, "");
++
++      // Direct release asset / archive URL -> download directly
++      if (
++        (parts[2] === "releases" && parts[3] === "download") ||
++        parts[2] === "archive"
++      ) {
++        return { downloadUrl: parsed.toString(), subdir: subdirOverride, headers: ghHeaders };
++      }
++      // `https://github.com/owner/repo/releases/tag/<tag>`
++      if (parts[2] === "releases" && parts[3] === "tag" && parts[4]) {
++        const tag = decodeURIComponent(parts.slice(4).join("/"));
++        const downloadUrl = await resolveGitHubReleaseArchive(
++          owner,
++          repo,
++          tag,
++          Boolean(subdirOverride),
++          ghHeaders,
++        );
++        return { downloadUrl, subdir: subdirOverride, headers: ghHeaders };
++      }
++      // `https://github.com/owner/repo/tree/<ref>/<subdir...>`
++      if (parts[2] === "tree" && parts[3]) {
++        const ref = decodeURIComponent(parts[3]!);
++        const treeSubdir = normalizeRelativePosix(parts.slice(4).map(decodeURIComponent).join("/"));
++        const downloadUrl = `https://api.github.com/repos/${owner}/${repo}/tarball/${encodeURIComponent(ref)}`;
++        return {
++          downloadUrl,
++          subdir: subdirOverride || treeSubdir,
++          headers: ghHeaders,
++        };
++      }
++      // `https://github.com/owner/repo`
++      if (parts.length === 2 || (parts[2] === "releases" && parts.length === 3)) {
++        const downloadUrl = await resolveGitHubReleaseArchive(
++          owner,
++          repo,
++          null,
++          Boolean(subdirOverride),
++          ghHeaders,
++        );
++        return { downloadUrl, subdir: subdirOverride, headers: ghHeaders };
++      }
++    }
++  }
++
++  return {
++    downloadUrl: parsed.toString(),
++    subdir: subdirOverride,
++    headers: host.endsWith("github.com") || host.endsWith("githubusercontent.com") ? ghHeaders : {},
++  };
++}
++
++function selectPluginFilesFromArchive(
++  rawFiles: readonly CollectedBundleFile[],
++  requestedSubdir: string,
++):
++  | { readonly ok: true; readonly files: readonly CollectedBundleFile[] }
++  | { readonly ok: false; readonly error: string; readonly candidates?: readonly string[] } {
++  if (rawFiles.length === 0) {
++    return { ok: false, error: "压缩包内没有可用文件。" };
++  }
++
++  // Strip a single common top-level wrapper folder (standard GitHub archive layout)
++  let files = rawFiles;
++  const firstSegments = new Set(files.map((f) => f.path.split("/")[0]!));
++  if (firstSegments.size === 1 && files.every((f) => f.path.includes("/"))) {
++    const prefix = `${[...firstSegments][0]!}/`;
++    files = files.map((f) => ({ path: f.path.slice(prefix.length), bytes: f.bytes }));
++  }
++
++  const normalizedSubdir = normalizeRelativePosix(requestedSubdir).replace(/\/+$/, "");
++  if (normalizedSubdir) {
++    const prefix = `${normalizedSubdir}/`;
++    const scoped = files
++      .filter((f) => f.path.startsWith(prefix))
++      .map((f) => ({ path: f.path.slice(prefix.length), bytes: f.bytes }));
++    if (!scoped.some((f) => f.path === "plugin.json")) {
++      return { ok: false, error: `在子目录 "${normalizedSubdir}" 中未找到 plugin.json。` };
++    }
++    return { ok: true, files: scoped };
++  }
++
++  if (files.some((f) => f.path === "plugin.json")) {
++    return { ok: true, files };
++  }
++
++  const manifestDirs = files
++    .filter((f) => f.path.endsWith("/plugin.json"))
++    .map((f) => f.path.slice(0, -"/plugin.json".length))
++    .sort((a, b) => a.localeCompare(b));
++
++  if (manifestDirs.length === 1) {
++    const onlyDir = manifestDirs[0]!;
++    const prefix = `${onlyDir}/`;
++    return {
++      ok: true,
++      files: files
++        .filter((f) => f.path.startsWith(prefix))
++        .map((f) => ({ path: f.path.slice(prefix.length), bytes: f.bytes })),
++    };
++  }
++
++  if (manifestDirs.length > 1) {
++    return {
++      ok: false,
++      error: "该仓库包含多个插件，请选择要安装的子目录。",
++      candidates: manifestDirs,
++    };
++  }
++
++  return { ok: false, error: "压缩包中未找到有效的 plugin.json。" };
++}
++
 +async function disposeGeneration(gen: ActiveGeneration): Promise<void> {
 +  if (gen.disposed) return;
 +  gen.disposed = true;
@@ -505,19 +1185,34 @@ new file mode 100644
 +}
 +
 +function serializePluginStatus(gen: ActiveGeneration) {
++  const hasWebEntry = Boolean(gen.manifest.entries?.web);
++  const hasServerEntry = Boolean(gen.manifest.entries?.server);
++  const pluginKind =
++    hasWebEntry && hasServerEntry ? "hybrid" : hasServerEntry ? "server" : "ui";
++  const webEntryRel = gen.manifest.entries?.web
++    ? normalizeRelativePosix(gen.manifest.entries.web)
++    : null;
++  const encodedRel = webEntryRel
++    ? webEntryRel
++        .split("/")
++        .map((segment) => encodeURIComponent(segment))
++        .join("/")
++    : null;
 +  return {
 +    manifest: gen.manifest,
 +    enabled: gen.enabled,
 +    status: gen.status,
 +    revision: gen.revision,
++    contentHash: gen.contentHash,
++    pluginKind,
 +    ...(gen.error ? { error: gen.error } : {}),
 +    installKind: gen.installKind,
 +    symlinkTarget: gen.symlinkTarget,
 +    config: gen.config,
-+    hasWebEntry: Boolean(gen.manifest.entries?.web),
-+    hasServerEntry: Boolean(gen.manifest.entries?.server),
-+    webEntryUrl: gen.manifest.entries?.web
-+      ? `${PLUGINS_ROUTE_PREFIX}/_host/entry/${encodeURIComponent(gen.pluginId)}`
++    hasWebEntry,
++    hasServerEntry,
++    webEntryUrl: encodedRel
++      ? `${PLUGINS_ROUTE_PREFIX}/_host/entry/${encodeURIComponent(gen.pluginId)}/${encodedRel}`
 +      : null,
 +  };
 +}
@@ -779,6 +1474,7 @@ new file mode 100644
 +    const saved = stateCache.plugins[id];
 +    const enabled = saved?.enabled ?? true;
 +    const config = mergeConfigWithDefaults(record.manifest, saved?.config);
++    const contentHash = await computePluginContentHash(record.realDir);
 +    const revision = ++revisionCounter;
 +
 +    const gen: ActiveGeneration = {
@@ -789,6 +1485,7 @@ new file mode 100644
 +      manifest: record.manifest,
 +      installKind: record.installKind,
 +      symlinkTarget: record.symlinkTarget,
++      contentHash,
 +      revision,
 +      enabled,
 +      status: enabled ? "active" : "disabled",
@@ -1007,19 +1704,38 @@ new file mode 100644
 +              headers: NO_STORE_HEADERS,
 +            });
 +          }
++          const relModulePath =
++            parts.length >= 4
++              ? parts.slice(3).map(decodeURIComponent).join("/")
++              : gen.manifest.entries.web;
 +          const webFile = yield* Effect.promise(() =>
-+            resolveContainedFile(gen.realDir, gen.manifest.entries!.web!),
++            resolveContainedFile(gen.realDir, relModulePath),
 +          );
 +          if (!webFile) {
-+            return HttpServerResponse.text("Plugin web entry missing", {
++            return HttpServerResponse.text("Plugin web module missing", {
 +              status: 404,
++              headers: NO_STORE_HEADERS,
++            });
++          }
++          const ext = NodePath.extname(webFile).toLowerCase();
++          if (ext === ".js" || ext === ".mjs") {
++            const propagated = new URLSearchParams();
++            for (const key of ["rev", "t", "wsTicket"] as const) {
++              const value = url.searchParams.get(key);
++              if (value) propagated.set(key, value);
++            }
++            const rawCode = yield* Effect.promise(() => NodeFSP.readFile(webFile, "utf8"));
++            const rewritten = rewriteRelativeEsmSpecifiers(rawCode, propagated.toString());
++            return HttpServerResponse.text(rewritten, {
++              status: 200,
++              contentType: "text/javascript; charset=utf-8",
 +              headers: NO_STORE_HEADERS,
 +            });
 +          }
 +          const bytes = yield* Effect.promise(() => NodeFSP.readFile(webFile));
 +          return HttpServerResponse.uint8Array(new Uint8Array(bytes), {
 +            status: 200,
-+            contentType: "text/javascript; charset=utf-8",
++            contentType: MIME_BY_EXT[ext] ?? "application/octet-stream",
 +            headers: NO_STORE_HEADERS,
 +          });
 +        }
@@ -1052,8 +1768,274 @@ new file mode 100644
 +          });
 +        }
 +
-+        // All mutating host endpoints require settings-write scope.
++        // All mutating / export host endpoints require settings-write scope.
 +        yield* authenticateMediaRequest(AuthSettingsWriteScope);
++
++        if (action === "bundle" && method === "GET") {
++          const pluginId = decodeURIComponent(parts[2] ?? "");
++          const gen = generations.get(pluginId);
++          if (!gen) {
++            return HttpServerResponse.jsonUnsafe(
++              { error: `Plugin not found: ${pluginId}` },
++              { status: 404, headers: NO_STORE_HEADERS },
++            );
++          }
++          const bundleResult = yield* Effect.promise(async () => {
++            try {
++              const bundle = await collectPluginBundleFiles(gen.realDir);
++              return { ok: true as const, bundle };
++            } catch (err) {
++              return { ok: false as const, error: errorMessage(err) };
++            }
++          });
++          if (!bundleResult.ok) {
++            return HttpServerResponse.jsonUnsafe(
++              { error: bundleResult.error },
++              { status: 400, headers: NO_STORE_HEADERS },
++            );
++          }
++          return HttpServerResponse.jsonUnsafe(
++            {
++              id: gen.pluginId,
++              version: gen.manifest.version,
++              contentHash: bundleResult.bundle.contentHash,
++              totalBytes: bundleResult.bundle.totalBytes,
++              files: bundleResult.bundle.files.map((file) => ({
++                path: file.path,
++                base64: file.bytes.toString("base64"),
++              })),
++            },
++            { headers: NO_STORE_HEADERS },
++          );
++        }
++
++        if (action === "upload" && method === "POST") {
++          const body = (yield* Effect.promise(() => readRequestJson(request))) as Record<string, unknown>;
++          const id = typeof body.id === "string" ? body.id.trim() : "";
++          const rawFiles = Array.isArray(body.files) ? body.files : null;
++          const forceOverwriteSymlink = body.forceOverwriteSymlink === true;
++          if (!PLUGIN_ID_RE.test(id) || !rawFiles || rawFiles.length === 0 || rawFiles.length > MAX_BUNDLE_FILES) {
++            return HttpServerResponse.jsonUnsafe(
++              { error: `Expected valid { id, files } (1..${MAX_BUNDLE_FILES} files).` },
++              { status: 400, headers: NO_STORE_HEADERS },
++            );
++          }
++
++          const uploadOutcome = yield* Effect.promise(async () => {
++            try {
++              const decodedFiles: Array<{ path: string; bytes: Buffer }> = [];
++              let totalBytes = 0;
++              let manifestBytes: Buffer | null = null;
++
++              for (const item of rawFiles) {
++                if (!isPlainRecord(item)) {
++                  throw new Error("Each bundle file entry must be an object { path, base64 }.");
++                }
++                const relPath = typeof item.path === "string" ? normalizeRelativePosix(item.path) : "";
++                const b64 = typeof item.base64 === "string" ? item.base64 : null;
++                if (!isSafeRelativeEntry(relPath) || b64 === null) {
++                  throw new Error(`Invalid bundle file entry: ${JSON.stringify(item.path)}`);
++                }
++                const bytes = Buffer.from(b64, "base64");
++                totalBytes += bytes.length;
++                if (totalBytes > MAX_BUNDLE_BYTES) {
++                  throw new Error(
++                    `Uploaded bundle exceeds maximum size of ${Math.round(MAX_BUNDLE_BYTES / (1024 * 1024))} MiB.`,
++                  );
++                }
++                if (relPath === "plugin.json") manifestBytes = bytes;
++                decodedFiles.push({ path: relPath, bytes });
++              }
++
++              if (!manifestBytes) {
++                throw new Error("Uploaded bundle is missing plugin.json.");
++              }
++              const manifest = validateManifest(JSON.parse(manifestBytes.toString("utf8")));
++              if (manifest.id !== id) {
++                throw new Error(`Bundle plugin.json id (${manifest.id}) does not match target id (${id}).`);
++              }
++
++              await NodeFSP.mkdir(pluginsDir, { recursive: true });
++              const destDir = NodePath.join(pluginsDir, id);
++              if (!isWithinRoot(pluginsDir, destDir) || destDir === pluginsDir) {
++                throw new Error(`Unsafe plugin destination path for ${id}`);
++              }
++              const existing = await NodeFSP.lstat(destDir).catch(() => null);
++              if (existing?.isSymbolicLink() && !forceOverwriteSymlink) {
++                return {
++                  ok: false as const,
++                  status: 409 as const,
++                  isSymlink: true,
++                  error: "目标环境上的该插件是软链开发目录，为避免覆盖源码，请确认后再强制覆盖。",
++                };
++              }
++
++              const tmpDir = NodePath.join(pluginsDir, `.upload-${id}-${process.pid}-${Date.now()}`);
++              try {
++                await NodeFSP.mkdir(tmpDir, { recursive: true });
++                for (const file of decodedFiles) {
++                  const target = NodePath.resolve(tmpDir, file.path);
++                  if (!isWithinRoot(tmpDir, target)) {
++                    throw new Error(`Bundle path escapes target dir: ${file.path}`);
++                  }
++                  await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
++                  await NodeFSP.writeFile(target, file.bytes);
++                }
++                if (existing) {
++                  if (existing.isSymbolicLink()) {
++                    await NodeFSP.unlink(destDir);
++                  } else {
++                    await NodeFSP.rm(destDir, { recursive: true, force: true });
++                  }
++                }
++                await NodeFSP.rename(tmpDir, destDir);
++              } catch (err) {
++                await NodeFSP.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
++                throw err;
++              }
++
++              await loadPersistedState();
++              const existingState = stateCache.plugins[id];
++              stateCache.plugins[id] = {
++                ...(existingState ?? {}),
++                enabled: existingState?.enabled ?? true,
++              };
++              await savePersistedState();
++              await reloadOne(id);
++              return { ok: true as const, id };
++            } catch (err) {
++              return {
++                ok: false as const,
++                status: 400 as const,
++                isSymlink: false,
++                error: errorMessage(err),
++              };
++            }
++          });
++
++          if (!uploadOutcome.ok) {
++            return HttpServerResponse.jsonUnsafe(
++              { error: uploadOutcome.error, ...(uploadOutcome.isSymlink ? { isSymlink: true } : {}) },
++              { status: uploadOutcome.status, headers: NO_STORE_HEADERS },
++            );
++          }
++          return HttpServerResponse.jsonUnsafe(
++            { ...snapshotPayload(), uploadedId: uploadOutcome.id },
++            { headers: NO_STORE_HEADERS },
++          );
++        }
++
++        if (action === "install-url" && method === "POST") {
++          const body = (yield* Effect.promise(() => readRequestJson(request))) as Record<string, unknown>;
++          const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
++          const rawSubdir = typeof body.subdir === "string" ? body.subdir.trim() : "";
++          const forceOverwriteSymlink = body.forceOverwriteSymlink === true;
++          if (!rawUrl) {
++            return HttpServerResponse.jsonUnsafe(
++              { error: "请输入 GitHub 仓库地址或 Release zip/tar.gz 链接。" },
++              { status: 400, headers: NO_STORE_HEADERS },
++            );
++          }
++
++          const urlOutcome = yield* Effect.promise(async () => {
++            try {
++              const target = await resolveInstallUrlTarget(rawUrl, rawSubdir);
++              const downloaded = await fetchBufferWithLimit(target.downloadUrl, target.headers);
++              const extracted = extractArchiveBuffer(downloaded.bytes);
++              const selected = selectPluginFilesFromArchive(extracted, target.subdir);
++              if (!selected.ok) {
++                return {
++                  ok: false as const,
++                  status: 400 as const,
++                  error: selected.error,
++                  ...(selected.candidates ? { candidates: selected.candidates } : {}),
++                };
++              }
++              const manifestFile = selected.files.find((f) => f.path === "plugin.json");
++              if (!manifestFile) {
++                return { ok: false as const, status: 400 as const, error: "插件缺少 plugin.json。" };
++              }
++              const manifest = validateManifest(JSON.parse(manifestFile.bytes.toString("utf8")));
++              const id = manifest.id;
++
++              await NodeFSP.mkdir(pluginsDir, { recursive: true });
++              const destDir = NodePath.join(pluginsDir, id);
++              if (!isWithinRoot(pluginsDir, destDir) || destDir === pluginsDir) {
++                throw new Error(`Unsafe plugin destination path for ${id}`);
++              }
++              const existing = await NodeFSP.lstat(destDir).catch(() => null);
++              if (existing?.isSymbolicLink() && !forceOverwriteSymlink) {
++                return {
++                  ok: false as const,
++                  status: 409 as const,
++                  isSymlink: true,
++                  error: "目标位置已存在同名软链开发目录，请确认后再强制覆盖。",
++                };
++              }
++
++              const tmpDir = NodePath.join(pluginsDir, `.urlinstall-${id}-${process.pid}-${Date.now()}`);
++              try {
++                await NodeFSP.mkdir(tmpDir, { recursive: true });
++                for (const file of selected.files) {
++                  const fileDest = NodePath.resolve(tmpDir, file.path);
++                  if (!isWithinRoot(tmpDir, fileDest)) {
++                    throw new Error(`Archive path escapes target dir: ${file.path}`);
++                  }
++                  await NodeFSP.mkdir(NodePath.dirname(fileDest), { recursive: true });
++                  await NodeFSP.writeFile(fileDest, file.bytes);
++                }
++                if (existing) {
++                  if (existing.isSymbolicLink()) {
++                    await NodeFSP.unlink(destDir);
++                  } else {
++                    await NodeFSP.rm(destDir, { recursive: true, force: true });
++                  }
++                }
++                await NodeFSP.rename(tmpDir, destDir);
++              } catch (err) {
++                await NodeFSP.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
++                throw err;
++              }
++
++              await loadPersistedState();
++              const existingState = stateCache.plugins[id];
++              stateCache.plugins[id] = {
++                ...(existingState ?? {}),
++                enabled: existingState?.enabled ?? true,
++              };
++              await savePersistedState();
++              await reloadOne(id);
++              return { ok: true as const, id, resolvedUrl: downloaded.finalUrl };
++            } catch (err) {
++              return {
++                ok: false as const,
++                status: 400 as const,
++                error: errorMessage(err),
++              };
++            }
++          });
++
++          if (!urlOutcome.ok) {
++            return HttpServerResponse.jsonUnsafe(
++              {
++                error: urlOutcome.error,
++                ...("isSymlink" in urlOutcome && urlOutcome.isSymlink ? { isSymlink: true } : {}),
++                ...("candidates" in urlOutcome && urlOutcome.candidates
++                  ? { candidates: urlOutcome.candidates }
++                  : {}),
++              },
++              { status: urlOutcome.status, headers: NO_STORE_HEADERS },
++            );
++          }
++          return HttpServerResponse.jsonUnsafe(
++            {
++              ...snapshotPayload(),
++              installedId: urlOutcome.id,
++              resolvedUrl: urlOutcome.resolvedUrl,
++            },
++            { headers: NO_STORE_HEADERS },
++          );
++        }
 +
 +        if (action === "toggle" && method === "POST") {
 +          const body = (yield* Effect.promise(() => readRequestJson(request))) as Record<string, unknown>;
@@ -1115,38 +2097,39 @@ new file mode 100644
 +            : rawSourcePath;
 +          const resolvedSource = NodePath.resolve(expandedSource);
 +          const installOutcome = yield* Effect.promise(async () => {
-+            const manifestRaw = await NodeFSP.readFile(
-+              NodePath.join(resolvedSource, "plugin.json"),
-+              "utf8",
-+            );
-+            const manifest = validateManifest(JSON.parse(manifestRaw));
-+            await NodeFSP.mkdir(pluginsDir, { recursive: true });
-+            const destDir = NodePath.join(pluginsDir, manifest.id);
-+            const existing = await NodeFSP.lstat(destDir).catch(() => null);
-+            if (existing) {
-+              if (existing.isSymbolicLink()) {
-+                await NodeFSP.unlink(destDir);
-+              } else {
-+                await NodeFSP.rm(destDir, { recursive: true, force: true });
++            try {
++              const manifestRaw = await NodeFSP.readFile(
++                NodePath.join(resolvedSource, "plugin.json"),
++                "utf8",
++              );
++              const manifest = validateManifest(JSON.parse(manifestRaw));
++              await NodeFSP.mkdir(pluginsDir, { recursive: true });
++              const destDir = NodePath.join(pluginsDir, manifest.id);
++              const existing = await NodeFSP.lstat(destDir).catch(() => null);
++              if (existing) {
++                if (existing.isSymbolicLink()) {
++                  await NodeFSP.unlink(destDir);
++                } else {
++                  await NodeFSP.rm(destDir, { recursive: true, force: true });
++                }
 +              }
++              if (mode === "symlink") {
++                await NodeFSP.symlink(resolvedSource, destDir, "dir");
++              } else {
++                await copyDirectoryRecursive(resolvedSource, destDir);
++              }
++              await loadPersistedState();
++              stateCache.plugins[manifest.id] = {
++                ...(stateCache.plugins[manifest.id] ?? {}),
++                enabled: true,
++              };
++              await savePersistedState();
++              await reloadOne(manifest.id);
++              return { ok: true as const, id: manifest.id };
++            } catch (err) {
++              return { ok: false as const, error: errorMessage(err) };
 +            }
-+            if (mode === "symlink") {
-+              await NodeFSP.symlink(resolvedSource, destDir, "dir");
-+            } else {
-+              await copyDirectoryRecursive(resolvedSource, destDir);
-+            }
-+            await loadPersistedState();
-+            stateCache.plugins[manifest.id] = {
-+              ...(stateCache.plugins[manifest.id] ?? {}),
-+              enabled: true,
-+            };
-+            await savePersistedState();
-+            await reloadOne(manifest.id);
-+            return manifest.id;
-+          }).pipe(
-+            Effect.map((id) => ({ ok: true as const, id })),
-+            Effect.catch((err) => Effect.succeed({ ok: false as const, error: errorMessage(err) })),
-+          );
++          });
 +          if (!installOutcome.ok) {
 +            return HttpServerResponse.jsonUnsafe(
 +              { error: installOutcome.error },
@@ -1298,7 +2281,7 @@ diff --git a/apps/web/src/plugins/pluginRuntime.ts b/apps/web/src/plugins/plugin
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/plugins/pluginRuntime.ts
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,993 @@
 +// @t3-plugin-loader-patched
 +import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 +import {
@@ -1325,6 +2308,7 @@ new file mode 100644
 +import { connectionAtomRuntime } from "../connection/runtime";
 +import { useRightPanelStore } from "../rightPanelStore";
 +import { appAtomRegistry } from "../rpc/atomRegistry";
++import { environmentPresentations } from "../state/presentation";
 +import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
 +import { environmentSession } from "../state/session";
 +import { environmentThreadDetails, environmentThreadShells, threadEnvironment } from "../state/threads";
@@ -1356,11 +2340,15 @@ new file mode 100644
 +  readonly configSchema?: readonly PluginConfigField[];
 +}
 +
++export type PluginKind = "ui" | "hybrid" | "server";
++
 +export interface PluginStatusEntry {
 +  readonly manifest: PluginManifest;
 +  readonly enabled: boolean;
 +  readonly status: "active" | "disabled" | "error";
 +  readonly revision: number;
++  readonly contentHash?: string;
++  readonly pluginKind?: PluginKind;
 +  readonly error?: string;
 +  readonly installKind: "symlink" | "directory";
 +  readonly symlinkTarget: string | null;
@@ -1368,6 +2356,36 @@ new file mode 100644
 +  readonly hasWebEntry: boolean;
 +  readonly hasServerEntry: boolean;
 +  readonly webEntryUrl: string | null;
++}
++
++export interface PluginBundleFile {
++  readonly path: string;
++  readonly base64: string;
++}
++
++export interface PluginBundlePayload {
++  readonly id: string;
++  readonly version: string;
++  readonly contentHash: string;
++  readonly totalBytes: number;
++  readonly files: readonly PluginBundleFile[];
++}
++
++export class PluginUploadConflictError extends Error {
++  readonly isSymlink = true;
++  constructor(message: string) {
++    super(message);
++    this.name = "PluginUploadConflictError";
++  }
++}
++
++export class PluginInstallSubdirError extends Error {
++  readonly candidates: readonly string[];
++  constructor(message: string, candidates: readonly string[]) {
++    super(message);
++    this.name = "PluginInstallSubdirError";
++    this.candidates = candidates;
++  }
 +}
 +
 +export interface PluginBrokenEntry {
@@ -1429,16 +2447,21 @@ new file mode 100644
 +}
 +
 +const PLUGINS_HUB_BASE = "/api/plugins";
++const AUTO_SYNC_HYBRID_STORAGE_KEY = "t3:plugins:autoSyncHybrid";
 +const runtimeListeners = new Set<() => void>();
 +let runtimeVersion = 0;
++let autoSyncVersion = 0;
 +
 +const registeredPanels = new Map<string, RegisteredPluginPanel>();
 +const allowedMarkdownProtocols = new Map<string, Set<string>>();
 +const markdownLinkHandlers = new Map<string, PluginMarkdownLinkHandler>();
 +const loadedWebPlugins = new Map<string, LoadedWebPlugin>();
 +const clientWebErrors = new Map<string, string>();
++const autoSyncSkippedSymlinks = new Set<string>();
 +let runtimeStarted = false;
 +let syncChain: Promise<void> = Promise.resolve();
++let autoSyncChain: Promise<void> = Promise.resolve();
++let lastAutoSyncFingerprint = "";
 +
 +function emitRuntimeChange(): void {
 +  runtimeVersion += 1;
@@ -1464,6 +2487,201 @@ new file mode 100644
 +
 +export function usePluginRuntimeVersion(): number {
 +  return useSyncExternalStore(subscribePluginRuntime, getPluginRuntimeVersion);
++}
++
++export function getPluginAutoSyncVersion(): number {
++  return autoSyncVersion;
++}
++
++export function usePluginAutoSyncVersion(): number {
++  return useSyncExternalStore(subscribePluginRuntime, getPluginAutoSyncVersion);
++}
++
++export function getAutoSyncHybridPlugins(): boolean {
++  try {
++    return window.localStorage.getItem(AUTO_SYNC_HYBRID_STORAGE_KEY) !== "false";
++  } catch {
++    return true;
++  }
++}
++
++export function setAutoSyncHybridPlugins(enabled: boolean): void {
++  try {
++    window.localStorage.setItem(AUTO_SYNC_HYBRID_STORAGE_KEY, enabled ? "true" : "false");
++  } catch {
++    // Ignore storage errors in restricted environments.
++  }
++  emitRuntimeChange();
++  if (enabled) {
++    void autoSyncHybridPluginsToRemotes({ forceCheck: true });
++  }
++}
++
++export function useAutoSyncHybridPlugins(): boolean {
++  usePluginRuntimeVersion();
++  return getAutoSyncHybridPlugins();
++}
++
++export function isAutoSyncSymlinkSkipped(
++  pluginId: string,
++  environmentId: EnvironmentId,
++): boolean {
++  return autoSyncSkippedSymlinks.has(`${pluginId}:${environmentId}`);
++}
++
++export function clearAutoSyncSymlinkSkipped(
++  pluginId: string,
++  environmentId: EnvironmentId,
++): void {
++  if (autoSyncSkippedSymlinks.delete(`${pluginId}:${environmentId}`)) {
++    autoSyncVersion += 1;
++    emitRuntimeChange();
++  }
++}
++
++export interface AutoSyncResult {
++  readonly syncedCount: number;
++  readonly skippedSymlinks: number;
++  readonly failedCount: number;
++}
++
++export async function autoSyncHybridPluginsToRemotes(options?: {
++  readonly targetEnvironmentId?: EnvironmentId;
++  readonly forceCheck?: boolean;
++  readonly primaryBootstrap?: PluginBootstrapPayload | null;
++}): Promise<AutoSyncResult> {
++  let result: AutoSyncResult = { syncedCount: 0, skippedSymlinks: 0, failedCount: 0 };
++  const run = async () => {
++    if (!getAutoSyncHybridPlugins()) return;
++    const primaryEnvId = appAtomRegistry.get(primaryEnvironmentIdAtom);
++    if (!primaryEnvId) return;
++
++    const presentations = appAtomRegistry.get(environmentPresentations.presentationsAtom);
++    const connectedRemotes: Array<{
++      readonly environmentId: EnvironmentId;
++      readonly label: string;
++    }> = [];
++    for (const [envId, presentation] of presentations.entries()) {
++      if (envId === primaryEnvId) continue;
++      if (presentation.connection.phase !== "connected") continue;
++      if (options?.targetEnvironmentId && envId !== options.targetEnvironmentId) continue;
++      connectedRemotes.push({
++        environmentId: envId,
++        label: presentation.entry.target.label,
++      });
++    }
++    if (connectedRemotes.length === 0) return;
++
++    let primaryBootstrap = options?.primaryBootstrap ?? null;
++    if (!primaryBootstrap) {
++      try {
++        primaryBootstrap = await fetchPluginBootstrap(primaryEnvId);
++      } catch {
++        return;
++      }
++    }
++    if (!primaryBootstrap) return;
++
++    const hybridPlugins = primaryBootstrap.plugins.filter(
++      (entry) => entry.enabled && entry.hasServerEntry,
++    );
++    if (hybridPlugins.length === 0) return;
++
++    const fingerprint = `${primaryEnvId}|${connectedRemotes
++      .map((remote) => remote.environmentId)
++      .sort()
++      .join(",")}|${hybridPlugins
++      .map(
++        (plugin) =>
++          `${plugin.manifest.id}@${plugin.manifest.version}#${plugin.contentHash ?? plugin.revision}`,
++      )
++      .sort()
++      .join(",")}`;
++    if (!options?.forceCheck && !options?.targetEnvironmentId && fingerprint === lastAutoSyncFingerprint) {
++      return;
++    }
++    if (!options?.targetEnvironmentId) {
++      lastAutoSyncFingerprint = fingerprint;
++    }
++
++    let syncedCount = 0;
++    let skippedSymlinks = 0;
++    let failedCount = 0;
++    let stateChanged = false;
++    const syncedLabels: string[] = [];
++
++    for (const remote of connectedRemotes) {
++      let remoteBootstrap: PluginBootstrapPayload | null;
++      try {
++        remoteBootstrap = await fetchPluginBootstrap(remote.environmentId);
++      } catch {
++        continue;
++      }
++      if (!remoteBootstrap) continue;
++      const remoteById = new Map(remoteBootstrap.plugins.map((p) => [p.manifest.id, p]));
++
++      for (const entry of hybridPlugins) {
++        const pluginId = entry.manifest.id;
++        const skipKey = `${pluginId}:${remote.environmentId}`;
++        const remoteEntry = remoteById.get(pluginId) ?? null;
++        const needsSync =
++          !remoteEntry ||
++          (Boolean(entry.contentHash) &&
++            Boolean(remoteEntry.contentHash) &&
++            entry.contentHash !== remoteEntry.contentHash) ||
++          entry.manifest.version !== remoteEntry.manifest.version;
++
++        if (!needsSync) {
++          if (autoSyncSkippedSymlinks.delete(skipKey)) stateChanged = true;
++          continue;
++        }
++
++        if (remoteEntry?.installKind === "symlink") {
++          if (!autoSyncSkippedSymlinks.has(skipKey)) {
++            autoSyncSkippedSymlinks.add(skipKey);
++            stateChanged = true;
++          }
++          skippedSymlinks += 1;
++          continue;
++        }
++
++        try {
++          await syncPluginToEnvironment(primaryEnvId, remote.environmentId, pluginId);
++          if (autoSyncSkippedSymlinks.delete(skipKey)) stateChanged = true;
++          syncedCount += 1;
++          syncedLabels.push(`${entry.manifest.name} → ${remote.label}`);
++        } catch (err) {
++          if (err instanceof PluginUploadConflictError) {
++            if (!autoSyncSkippedSymlinks.has(skipKey)) {
++              autoSyncSkippedSymlinks.add(skipKey);
++              stateChanged = true;
++            }
++            skippedSymlinks += 1;
++          } else {
++            failedCount += 1;
++          }
++        }
++      }
++    }
++
++    result = { syncedCount, skippedSymlinks, failedCount };
++    if (syncedCount > 0 || stateChanged) {
++      autoSyncVersion += 1;
++      emitRuntimeChange();
++    }
++    if (syncedCount > 0) {
++      toastManager.add({
++        type: "info",
++        title: `已自动同步 ${syncedCount} 项双端插件到远端`,
++        description:
++          syncedLabels.slice(0, 3).join("，") + (syncedLabels.length > 3 ? " 等" : ""),
++      });
++    }
++  };
++
++  autoSyncChain = autoSyncChain.then(run, run);
++  await autoSyncChain;
++  return result;
 +}
 +
 +export function getClientWebError(pluginId: string): string | null {
@@ -1591,6 +2809,100 @@ new file mode 100644
 +    throw new Error(`Failed to load plugins (${res.status}): ${await res.text()}`);
 +  }
 +  return (await res.json()) as PluginBootstrapPayload;
++}
++
++export async function fetchPluginBundle(
++  environmentId: EnvironmentId,
++  pluginId: string,
++): Promise<PluginBundlePayload> {
++  const res = await fetchPluginHost(
++    environmentId,
++    `/_host/bundle/${encodeURIComponent(pluginId)}`,
++    { method: "GET" },
++  );
++  const text = await res.text();
++  if (!res.ok) {
++    throw new Error(text || `Failed to export plugin bundle (${res.status})`);
++  }
++  return JSON.parse(text) as PluginBundlePayload;
++}
++
++export async function uploadPluginBundle(
++  targetEnvironmentId: EnvironmentId,
++  bundle: PluginBundlePayload,
++  options?: { readonly forceOverwriteSymlink?: boolean },
++): Promise<PluginBootstrapPayload> {
++  const res = await fetchPluginHost(targetEnvironmentId, "/_host/upload", {
++    method: "POST",
++    body: JSON.stringify({
++      id: bundle.id,
++      files: bundle.files,
++      ...(options?.forceOverwriteSymlink ? { forceOverwriteSymlink: true } : {}),
++    }),
++  });
++  const text = await res.text();
++  if (res.status === 409) {
++    let message = text || "目标环境插件为软链开发目录";
++    try {
++      const parsed = JSON.parse(text) as { error?: string };
++      if (parsed.error) message = parsed.error;
++    } catch {
++      // keep raw text
++    }
++    throw new PluginUploadConflictError(message);
++  }
++  if (!res.ok) {
++    throw new Error(text || `Failed to upload plugin bundle (${res.status})`);
++  }
++  return (text ? JSON.parse(text) : {}) as PluginBootstrapPayload;
++}
++
++export async function syncPluginToEnvironment(
++  sourceEnvironmentId: EnvironmentId,
++  targetEnvironmentId: EnvironmentId,
++  pluginId: string,
++  options?: { readonly forceOverwriteSymlink?: boolean },
++): Promise<PluginBootstrapPayload> {
++  const bundle = await fetchPluginBundle(sourceEnvironmentId, pluginId);
++  return uploadPluginBundle(targetEnvironmentId, bundle, options);
++}
++
++export async function installPluginFromUrl(
++  environmentId: EnvironmentId,
++  input: {
++    readonly url: string;
++    readonly subdir?: string;
++    readonly forceOverwriteSymlink?: boolean;
++  },
++): Promise<PluginBootstrapPayload & { readonly installedId?: string }> {
++  const res = await fetchPluginHost(environmentId, "/_host/install-url", {
++    method: "POST",
++    body: JSON.stringify({
++      url: input.url,
++      ...(input.subdir ? { subdir: input.subdir } : {}),
++      ...(input.forceOverwriteSymlink ? { forceOverwriteSymlink: true } : {}),
++    }),
++  });
++  const text = await res.text();
++  let parsed: { error?: string; isSymlink?: boolean; candidates?: string[] } | null = null;
++  try {
++    parsed = text ? (JSON.parse(text) as { error?: string; isSymlink?: boolean; candidates?: string[] }) : null;
++  } catch {
++    parsed = null;
++  }
++  if (res.status === 409 && parsed?.isSymlink) {
++    throw new PluginUploadConflictError(parsed.error ?? "目标位置已存在软链开发目录");
++  }
++  if (!res.ok) {
++    if (Array.isArray(parsed?.candidates) && parsed.candidates.length > 0) {
++      throw new PluginInstallSubdirError(
++        parsed.error ?? "该仓库包含多个插件，请选择子目录。",
++        parsed.candidates,
++      );
++    }
++    throw new Error(parsed?.error || text || `Failed to install from URL (${res.status})`);
++  }
++  return (parsed ?? {}) as PluginBootstrapPayload & { readonly installedId?: string };
 +}
 +
 +export async function postPluginHostAction<T = PluginBootstrapPayload>(
@@ -1863,7 +3175,10 @@ new file mode 100644
 +      try {
 +        const access = await readPluginAccess(primaryEnvId, false);
 +        if (!access) continue;
-+        const entryBase = `${access.httpBase.replace(/\/+$/, "")}/_host/entry/${encodeURIComponent(id)}?rev=${entry.revision}&t=${Date.now()}`;
++        const entrySubPath = entry.webEntryUrl.startsWith(`${PLUGINS_HUB_BASE}/`)
++          ? entry.webEntryUrl.slice(PLUGINS_HUB_BASE.length)
++          : `/_host/entry/${encodeURIComponent(id)}`;
++        const entryBase = `${access.httpBase.replace(/\/+$/, "")}${entrySubPath}?rev=${entry.revision}&t=${Date.now()}`;
 +        const moduleUrl = withDeviceHubQuery(entryBase, access);
 +        const mod = (await import(/* @vite-ignore */ moduleUrl)) as Record<string, unknown>;
 +        const activateFn =
@@ -1896,6 +3211,10 @@ new file mode 100644
 +      }
 +    }
 +    emitRuntimeChange();
++    void autoSyncHybridPluginsToRemotes({
++      forceCheck: Boolean(options?.forceReload),
++      primaryBootstrap: bootstrap,
++    });
 +  };
 +
 +  syncChain = syncChain.then(run, run);
@@ -1907,6 +3226,7 @@ new file mode 100644
 +  runtimeStarted = true;
 +  (window as unknown as { __T3_PLUGIN_RUNTIME__?: unknown }).__T3_PLUGIN_RUNTIME__ = {
 +    sync: syncLocalWebPlugins,
++    autoSyncRemotes: autoSyncHybridPluginsToRemotes,
 +    getRegisteredPluginPanels,
 +  };
 +  let syncedEnvId: EnvironmentId | null = null;
@@ -1916,6 +3236,30 @@ new file mode 100644
 +      if (envId && envId !== syncedEnvId) {
 +        syncedEnvId = envId;
 +        void syncLocalWebPlugins();
++      }
++    },
++    { immediate: true },
++  );
++  const knownConnectedRemotes = new Set<EnvironmentId>();
++  appAtomRegistry.subscribe(
++    environmentPresentations.presentationsAtom,
++    (presentations) => {
++      const primaryEnvId = appAtomRegistry.get(primaryEnvironmentIdAtom);
++      const currentConnected = new Set<EnvironmentId>();
++      const newlyConnected: EnvironmentId[] = [];
++      for (const [envId, presentation] of presentations.entries()) {
++        if (envId === primaryEnvId) continue;
++        if (presentation.connection.phase === "connected") {
++          currentConnected.add(envId);
++          if (!knownConnectedRemotes.has(envId)) {
++            newlyConnected.push(envId);
++          }
++        }
++      }
++      knownConnectedRemotes.clear();
++      for (const envId of currentConnected) knownConnectedRemotes.add(envId);
++      for (const envId of newlyConnected) {
++        void autoSyncHybridPluginsToRemotes({ targetEnvironmentId: envId, forceCheck: true });
 +      }
 +    },
 +    { immediate: true },
@@ -1935,19 +3279,39 @@ diff --git a/apps/web/src/components/settings/PluginsSettingsPanel.tsx b/apps/we
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/components/settings/PluginsSettingsPanel.tsx
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,1459 @@
 +// @t3-plugin-loader-patched
-+import { useCallback, useEffect, useState } from "react";
-+import { RefreshCwIcon, PlusIcon, Trash2Icon, BlocksIcon } from "lucide-react";
-+
-+import { usePrimaryEnvironmentId } from "../../state/environments";
++import type { EnvironmentId } from "@t3tools/contracts";
++import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 +import {
++  BlocksIcon,
++  ChevronDownIcon,
++  CloudDownloadIcon,
++  FolderOpenIcon,
++  PlusIcon,
++  RefreshCwIcon,
++} from "lucide-react";
++
++import { cn } from "../../lib/utils";
++import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
++import {
++  PluginInstallSubdirError,
++  PluginUploadConflictError,
++  clearAutoSyncSymlinkSkipped,
 +  fetchPluginBootstrap,
 +  getClientWebError,
++  installPluginFromUrl,
++  isAutoSyncSymlinkSkipped,
 +  postPluginHostAction,
++  setAutoSyncHybridPlugins,
 +  syncLocalWebPlugins,
++  syncPluginToEnvironment,
++  uploadPluginBundle,
++  useAutoSyncHybridPlugins,
++  usePluginAutoSyncVersion,
 +  usePluginRuntimeVersion,
 +  type PluginBootstrapPayload,
++  type PluginBundleFile,
 +  type PluginStatusEntry,
 +} from "../../plugins/pluginRuntime";
 +import { Badge } from "../ui/badge";
@@ -1955,175 +3319,513 @@ new file mode 100644
 +import { Input } from "../ui/input";
 +import { Switch } from "../ui/switch";
 +import { toastManager } from "../ui/toast";
++import { SettingsGroup } from "./SettingsGroup";
 +import { useSettingsScope } from "./SettingsScopeContext";
-+import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
++import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 +
-+function PluginCard(props: {
++interface RemotePluginSnapshot {
++  readonly environmentId: EnvironmentId;
++  readonly label: string;
++  readonly online: boolean;
++  readonly supported: boolean;
++  readonly loading: boolean;
++  readonly error: string | null;
++  readonly pluginsById: ReadonlyMap<string, PluginStatusEntry>;
++}
++
++function resolvePluginKindMeta(entry: PluginStatusEntry): {
++  readonly label: string;
++  readonly shortLabel: string;
++  readonly needsRemoteSync: boolean;
++} {
++  if (entry.hasWebEntry && entry.hasServerEntry) {
++    return {
++      label: "双端 (UI + 服务端)",
++      shortLabel: "双端",
++      needsRemoteSync: true,
++    };
++  }
++  if (entry.hasServerEntry) {
++    return {
++      label: "仅服务端",
++      shortLabel: "仅服务端",
++      needsRemoteSync: true,
++    };
++  }
++  return {
++    label: "仅前端 (UI)",
++    shortLabel: "仅前端",
++    needsRemoteSync: false,
++  };
++}
++
++function isRemotePluginOutOfSync(
++  entry: PluginStatusEntry,
++  remoteEntry: PluginStatusEntry | null,
++): boolean {
++  if (!remoteEntry) return true;
++  if (entry.contentHash && remoteEntry.contentHash && entry.contentHash !== remoteEntry.contentHash) {
++    return true;
++  }
++  return entry.manifest.version !== remoteEntry.manifest.version;
++}
++
++function compactSymlinkTail(symlinkTarget: string): string {
++  const parts = symlinkTarget.replaceAll("\\", "/").split("/").filter(Boolean);
++  return parts.length > 2 ? parts.slice(-2).join("/") : symlinkTarget;
++}
++
++function PluginDetailPane(props: {
 +  readonly entry: PluginStatusEntry;
 +  readonly isPrimary: boolean;
 +  readonly busy: boolean;
-+  readonly onToggle: (enabled: boolean) => void;
 +  readonly onReload: () => void;
 +  readonly onUninstall: () => void;
-+  readonly onSaveConfig: (config: Record<string, unknown>) => void;
++  readonly onSaveConfig: (config: Record<string, unknown>, fieldLabel?: string) => void;
 +}) {
 +  const { entry } = props;
 +  const webError = props.isPrimary ? getClientWebError(entry.manifest.id) : null;
 +  const combinedError = entry.error ?? webError;
++  const kindMeta = resolvePluginKindMeta(entry);
 +  const [draftConfig, setDraftConfig] = useState<Record<string, unknown>>(entry.config);
 +
 +  useEffect(() => {
 +    setDraftConfig(entry.config);
-+  }, [entry.config, entry.revision]);
++  }, [entry.config, entry.revision, entry.manifest.id]);
 +
-+  const statusVariant = combinedError
-+    ? "destructive"
-+    : entry.enabled
-+      ? "default"
-+      : "secondary";
-+  const statusLabel = combinedError ? "报错" : entry.enabled ? "运行中" : "已禁用";
++  const statusBadge = combinedError ? (
++    <Badge variant="error" size="sm">
++      报错
++    </Badge>
++  ) : entry.enabled ? (
++    <Badge variant="success" size="sm">
++      运行中
++    </Badge>
++  ) : (
++    <Badge variant="secondary" size="sm">
++      已停用
++    </Badge>
++  );
++
++  const commitFieldIfChanged = (key: string, nextValue: unknown, label: string) => {
++    const savedValue = entry.config[key];
++    if (Object.is(savedValue, nextValue)) return;
++    const nextConfig = { ...draftConfig, [key]: nextValue };
++    setDraftConfig(nextConfig);
++    props.onSaveConfig(nextConfig, label);
++  };
 +
 +  return (
-+    <div className="flex flex-col gap-3 rounded-lg border bg-card p-4">
-+      <div className="flex items-start justify-between gap-3">
-+        <div className="min-w-0 flex-1 space-y-1">
-+          <div className="flex flex-wrap items-center gap-2">
-+            <span className="font-medium text-sm">{entry.manifest.name}</span>
-+            <Badge variant="outline" className="font-mono text-[11px]">
-+              {entry.manifest.id}
-+            </Badge>
-+            <span className="text-xs text-muted-foreground">v{entry.manifest.version}</span>
-+            <Badge variant={statusVariant} className="text-[11px]">
-+              {statusLabel}
-+            </Badge>
-+            {entry.hasWebEntry ? (
-+              <Badge variant="outline" className="text-[10px]">
-+                Web
-+              </Badge>
-+            ) : null}
-+            {entry.hasServerEntry ? (
-+              <Badge variant="outline" className="text-[10px]">
-+                Server
-+              </Badge>
-+            ) : null}
-+            {entry.installKind === "symlink" ? (
-+              <Badge variant="secondary" className="text-[10px]">
-+                软链开发
-+              </Badge>
-+            ) : null}
-+          </div>
-+          {entry.manifest.description ? (
-+            <p className="text-xs text-muted-foreground">{entry.manifest.description}</p>
-+          ) : null}
-+          {entry.symlinkTarget ? (
-+            <p className="truncate font-mono text-[11px] text-muted-foreground">
-+              → {entry.symlinkTarget}
-+            </p>
-+          ) : null}
++    <div className="flex min-w-0 flex-col divide-y divide-border/50">
++      <div className="flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
++        <div className="flex min-w-0 items-baseline gap-2">
++          <h3 className="truncate text-sm font-semibold text-foreground">{entry.manifest.name}</h3>
++          <span className="shrink-0 font-mono text-xs text-muted-foreground">
++            v{entry.manifest.version}
++          </span>
 +        </div>
-+        <div className="flex shrink-0 items-center gap-2">
-+          <Switch
-+            checked={entry.enabled}
-+            disabled={props.busy}
-+            onCheckedChange={(checked) => props.onToggle(Boolean(checked))}
-+          />
-+          <Button
-+            size="xs"
-+            variant="outline"
-+            disabled={props.busy}
-+            onClick={props.onReload}
-+          >
-+            <RefreshCwIcon className="size-3.5" />
++        <div className="flex shrink-0 items-center gap-1.5">
++          <Button size="xs" variant="outline" disabled={props.busy} onClick={props.onReload}>
 +            重载
 +          </Button>
 +          <Button
 +            size="xs"
-+            variant="ghost"
++            variant="ghost-destructive"
 +            disabled={props.busy}
 +            onClick={props.onUninstall}
 +          >
-+            <Trash2Icon className="size-3.5" />
++            卸载
 +          </Button>
 +        </div>
 +      </div>
 +
-+      {combinedError ? (
-+        <details className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs">
-+          <summary className="cursor-pointer font-medium text-destructive">
-+            查看错误详情
-+          </summary>
-+          <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[11px]">
-+            {combinedError}
-+          </pre>
-+        </details>
-+      ) : null}
++      <div className="space-y-3 px-4 py-3.5 sm:px-5">
++        {entry.manifest.description ? (
++          <p className="text-xs leading-relaxed text-muted-foreground">
++            {entry.manifest.description}
++          </p>
++        ) : null}
 +
-+      {entry.manifest.configSchema && entry.manifest.configSchema.length > 0 ? (
-+        <div className="space-y-2 border-t pt-3">
-+          {entry.manifest.configSchema.map((field) => {
-+            const value = draftConfig[field.key] ?? field.default;
-+            return (
-+              <div key={field.key} className="flex items-center justify-between gap-4 text-xs">
-+                <div className="min-w-0">
-+                  <div className="font-medium">{field.label ?? field.key}</div>
-+                  {field.description ? (
-+                    <div className="text-muted-foreground">{field.description}</div>
-+                  ) : null}
-+                </div>
-+                {field.type === "boolean" ? (
-+                  <Switch
-+                    checked={Boolean(value)}
-+                    onCheckedChange={(checked) =>
-+                      setDraftConfig((prev) => ({ ...prev, [field.key]: Boolean(checked) }))
-+                    }
-+                  />
-+                ) : (
-+                  <Input
-+                    className="h-7 w-44 text-xs"
-+                    type={field.type === "number" ? "number" : "text"}
-+                    value={value === undefined ? "" : String(value)}
-+                    onChange={(event) => {
-+                      const raw = event.target.value;
-+                      setDraftConfig((prev) => ({
-+                        ...prev,
-+                        [field.key]: field.type === "number" ? Number(raw) : raw,
-+                      }));
-+                    }}
-+                  />
-+                )}
-+              </div>
-+            );
-+          })}
-+          <div className="flex justify-end">
-+            <Button
-+              size="xs"
-+              variant="secondary"
-+              disabled={props.busy}
-+              onClick={() => props.onSaveConfig(draftConfig)}
-+            >
-+              保存配置
-+            </Button>
++        <div className="space-y-2 text-xs">
++          <div className="flex items-center justify-between gap-4">
++            <span className="shrink-0 text-muted-foreground">状态</span>
++            <span>{statusBadge}</span>
++          </div>
++          <div className="flex items-center justify-between gap-4">
++            <span className="shrink-0 text-muted-foreground">插件 ID</span>
++            <span className="truncate font-mono text-foreground">{entry.manifest.id}</span>
++          </div>
++          <div className="flex items-center justify-between gap-4">
++            <span className="shrink-0 text-muted-foreground">类型</span>
++            <Badge variant={kindMeta.needsRemoteSync ? "info" : "outline"} size="sm">
++              {kindMeta.label}
++            </Badge>
++          </div>
++          <div className="flex items-center justify-between gap-4">
++            <span className="shrink-0 text-muted-foreground">安装方式</span>
++            {entry.installKind === "symlink" && entry.symlinkTarget ? (
++              <span
++                className="min-w-0 truncate text-right text-foreground"
++                title={entry.symlinkTarget}
++              >
++                软链开发{" "}
++                <span className="font-mono text-[11px] text-muted-foreground">
++                  → {compactSymlinkTail(entry.symlinkTarget)}
++                </span>
++              </span>
++            ) : (
++              <span className="text-foreground">复制安装（独立副本）</span>
++            )}
 +          </div>
 +        </div>
-+      ) : null}
++
++        {combinedError ? (
++          <details className="rounded-md border border-destructive/40 bg-destructive/5 p-2.5 text-xs">
++            <summary className="cursor-pointer font-medium text-destructive">查看错误详情</summary>
++            <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[11px]">
++              {combinedError}
++            </pre>
++          </details>
++        ) : null}
++      </div>
++
++      <div className="space-y-2 px-4 py-3.5 sm:px-5">
++        <div className="text-[11px] font-semibold tracking-wide text-muted-foreground">配置项</div>
++        {entry.manifest.configSchema && entry.manifest.configSchema.length > 0 ? (
++          <div className="divide-y divide-border/40">
++            {entry.manifest.configSchema.map((field) => {
++              const label = field.label ?? field.key;
++              const value = draftConfig[field.key] ?? field.default;
++              return (
++                <div
++                  key={field.key}
++                  className="flex items-center justify-between gap-4 py-2.5 first:pt-1 last:pb-0 text-xs"
++                >
++                  <div className="min-w-0 flex-1 space-y-0.5">
++                    <div className="font-medium text-foreground">{label}</div>
++                    {field.description ? (
++                      <div className="text-[11.5px] leading-snug text-muted-foreground">
++                        {field.description}
++                      </div>
++                    ) : null}
++                  </div>
++                  {field.type === "boolean" ? (
++                    <Switch
++                      size="sm"
++                      checked={Boolean(value)}
++                      disabled={props.busy}
++                      onCheckedChange={(checked) => {
++                        const nextVal = Boolean(checked);
++                        const nextConfig = { ...draftConfig, [field.key]: nextVal };
++                        setDraftConfig(nextConfig);
++                        props.onSaveConfig(nextConfig, label);
++                      }}
++                    />
++                  ) : (
++                    <Input
++                      className="h-8 w-36 text-xs sm:h-7"
++                      type={field.type === "number" ? "number" : "text"}
++                      disabled={props.busy}
++                      value={value === undefined ? "" : String(value)}
++                      onChange={(event) => {
++                        const raw = event.target.value;
++                        setDraftConfig((prev) => ({
++                          ...prev,
++                          [field.key]: field.type === "number" ? (raw === "" ? "" : Number(raw)) : raw,
++                        }));
++                      }}
++                      onBlur={(event) => {
++                        const raw = event.target.value;
++                        const parsed =
++                          field.type === "number"
++                            ? raw.trim() === ""
++                              ? (field.default ?? 0)
++                              : Number(raw)
++                            : raw;
++                        if (field.type === "number" && Number.isNaN(parsed)) return;
++                        commitFieldIfChanged(field.key, parsed, label);
++                      }}
++                      onKeyDown={(event) => {
++                        if (event.key === "Enter") {
++                          event.currentTarget.blur();
++                        }
++                      }}
++                    />
++                  )}
++                </div>
++              );
++            })}
++          </div>
++        ) : (
++          <div className="py-1 text-xs text-muted-foreground">此插件暂无可配置项。</div>
++        )}
++      </div>
 +    </div>
++  );
++}
++
++function RemoteSyncPill(props: {
++  readonly entry: PluginStatusEntry;
++  readonly remote: RemotePluginSnapshot;
++  readonly isHybridGroup: boolean;
++  readonly autoSyncHybrid: boolean;
++  readonly busy: boolean;
++  readonly syncingKey: string | null;
++  readonly onSync: (targetEnvId: EnvironmentId, targetLabel: string) => void;
++}) {
++  const { entry, remote, isHybridGroup, autoSyncHybrid } = props;
++  const syncKey = `${entry.manifest.id}:${remote.environmentId}`;
++  const isSyncing = props.syncingKey === syncKey;
++  const remoteEntry = remote.pluginsById.get(entry.manifest.id) ?? null;
++
++  if (!remote.online) {
++    return (
++      <span className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1 text-xs opacity-60">
++        <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/70" />
++        <span className="font-mono">{remote.label}</span>
++        <span className="text-muted-foreground">离线</span>
++      </span>
++    );
++  }
++
++  if (remote.loading) {
++    return (
++      <span className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1 text-xs">
++        <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/70" />
++        <span className="font-mono">{remote.label}</span>
++        <span className="text-muted-foreground">检测中…</span>
++      </span>
++    );
++  }
++
++  if (!remote.supported) {
++    return (
++      <span className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1 text-xs">
++        <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/70" />
++        <span className="font-mono">{remote.label}</span>
++        <span className="text-muted-foreground">未装宿主</span>
++      </span>
++    );
++  }
++
++  if (remote.error) {
++    return (
++      <span
++        className="inline-flex items-center gap-1.5 rounded-lg border border-destructive/40 bg-destructive/5 px-2.5 py-1 text-xs"
++        title={remote.error}
++      >
++        <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
++        <span className="font-mono">{remote.label}</span>
++        <span className="text-destructive">连接异常</span>
++      </span>
++    );
++  }
++
++  const outOfSync = isRemotePluginOutOfSync(entry, remoteEntry);
++  const remoteIsSymlink = remoteEntry?.installKind === "symlink";
++  const skippedByAutoSync =
++    isHybridGroup &&
++    remoteIsSymlink &&
++    (isAutoSyncSymlinkSkipped(entry.manifest.id, remote.environmentId) ||
++      (autoSyncHybrid && outOfSync));
++
++  let dotClass = "bg-muted-foreground/70";
++  let statusText = "未安装";
++  let statusTextClass = "text-muted-foreground";
++  let actionLabel = "同步";
++  let actionVariant: "default" | "outline" | "ghost-muted" = isHybridGroup ? "default" : "outline";
++
++  if (!remoteEntry) {
++    dotClass = "bg-muted-foreground/70";
++    statusText = "未安装";
++    statusTextClass = "text-muted-foreground";
++    actionLabel = "同步";
++    actionVariant = isHybridGroup ? "default" : "outline";
++  } else if (skippedByAutoSync) {
++    dotClass = "bg-warning";
++    statusText = "软链已跳过";
++    statusTextClass = "text-warning-foreground";
++    actionLabel = "覆盖";
++    actionVariant = "outline";
++  } else if (outOfSync) {
++    dotClass = "bg-warning";
++    statusText = remoteIsSymlink ? "有更新 (软链)" : "有更新";
++    statusTextClass = "text-warning-foreground";
++    actionLabel = remoteIsSymlink ? "覆盖" : "更新";
++    actionVariant = isHybridGroup && !remoteIsSymlink ? "default" : "outline";
++  } else {
++    dotClass = "bg-success";
++    statusText = remoteIsSymlink ? "已同步 (软链)" : "已同步";
++    statusTextClass = "text-success-foreground";
++    actionLabel = "重推";
++    actionVariant = "ghost-muted";
++  }
++
++  return (
++    <span className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/70 py-1 pr-1.5 pl-2.5 text-xs">
++      <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} />
++      <span className="font-mono text-foreground">{remote.label}</span>
++      <span className={statusTextClass}>{statusText}</span>
++      <Button
++        size="xs"
++        variant={actionVariant}
++        disabled={props.busy || isSyncing}
++        onClick={() => props.onSync(remote.environmentId, remote.label)}
++      >
++        {isSyncing ? "同步中…" : actionLabel}
++      </Button>
++    </span>
 +  );
 +}
 +
 +export function PluginsSettingsPanel() {
 +  usePluginRuntimeVersion();
++  const autoSyncVersion = usePluginAutoSyncVersion();
++  const autoSyncHybrid = useAutoSyncHybridPlugins();
 +  const primaryEnvironmentId = usePrimaryEnvironmentId();
++  const { environments: allEnvironments } = useEnvironments();
 +  const { environment } = useSettingsScope();
 +  const targetEnvironmentId = environment?.environmentId ?? primaryEnvironmentId;
 +  const isPrimary = targetEnvironmentId !== null && targetEnvironmentId === primaryEnvironmentId;
++
++  const remoteEnvironments = useMemo(
++    () => allEnvironments.filter((env) => env.environmentId !== primaryEnvironmentId),
++    [allEnvironments, primaryEnvironmentId],
++  );
++
++  const remoteEnvKey = useMemo(
++    () =>
++      remoteEnvironments
++        .map((env) => `${env.environmentId}:${env.connection.phase}:${env.label}`)
++        .join("|"),
++    [remoteEnvironments],
++  );
 +
 +  const [data, setData] = useState<PluginBootstrapPayload | null>(null);
 +  const [unsupported, setUnsupported] = useState(false);
 +  const [error, setError] = useState<string | null>(null);
 +  const [loading, setLoading] = useState(false);
 +  const [busy, setBusy] = useState(false);
++  const [bulkSyncing, setBulkSyncing] = useState(false);
++  const [syncingKey, setSyncingKey] = useState<string | null>(null);
++  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
++  const [remoteSnapshots, setRemoteSnapshots] = useState<readonly RemotePluginSnapshot[]>([]);
++  const [addMode, setAddMode] = useState<"local" | "url">("local");
 +  const [sourcePath, setSourcePath] = useState("");
 +  const [installMode, setInstallMode] = useState<"symlink" | "copy">("symlink");
++  const [remoteUrl, setRemoteUrl] = useState("");
++  const [remoteSubdir, setRemoteSubdir] = useState("");
++  const [subdirCandidates, setSubdirCandidates] = useState<readonly string[]>([]);
++  const folderUploadInputRef = useRef<HTMLInputElement | null>(null);
++
++  const plugins = data?.plugins ?? [];
++  const selectedPlugin = useMemo(
++    () => plugins.find((entry) => entry.manifest.id === selectedPluginId) ?? plugins[0] ?? null,
++    [plugins, selectedPluginId],
++  );
++
++  const hybridPlugins = useMemo(
++    () => plugins.filter((entry) => entry.hasServerEntry),
++    [plugins],
++  );
++  const uiPlugins = useMemo(
++    () => plugins.filter((entry) => !entry.hasServerEntry),
++    [plugins],
++  );
++
++  const hasOnlineSupportedRemote = useMemo(
++    () => remoteSnapshots.some((snap) => snap.online && snap.supported && !snap.error),
++    [remoteSnapshots],
++  );
++
++  const canPickLocalFolder =
++    isPrimary &&
++    typeof window !== "undefined" &&
++    typeof window.desktopBridge?.pickFolder === "function";
++
++  const refreshRemotes = useCallback(async () => {
++    if (!isPrimary || remoteEnvironments.length === 0) {
++      setRemoteSnapshots([]);
++      return;
++    }
++    setRemoteSnapshots((prev) => {
++      const prevById = new Map(prev.map((snap) => [snap.environmentId, snap]));
++      return remoteEnvironments.map((env) => {
++        const online = env.connection.phase === "connected";
++        const existing = prevById.get(env.environmentId);
++        if (!online) {
++          return {
++            environmentId: env.environmentId,
++            label: env.label,
++            online: false,
++            supported: false,
++            loading: false,
++            error: null,
++            pluginsById: new Map(),
++          };
++        }
++        return {
++          environmentId: env.environmentId,
++          label: env.label,
++          online: true,
++          supported: existing?.supported ?? true,
++          loading: true,
++          error: null,
++          pluginsById: existing?.pluginsById ?? new Map(),
++        };
++      });
++    });
++
++    const results = await Promise.all(
++      remoteEnvironments.map(async (env): Promise<RemotePluginSnapshot> => {
++        if (env.connection.phase !== "connected") {
++          return {
++            environmentId: env.environmentId,
++            label: env.label,
++            online: false,
++            supported: false,
++            loading: false,
++            error: null,
++            pluginsById: new Map(),
++          };
++        }
++        try {
++          const payload = await fetchPluginBootstrap(env.environmentId);
++          if (payload === null) {
++            return {
++              environmentId: env.environmentId,
++              label: env.label,
++              online: true,
++              supported: false,
++              loading: false,
++              error: null,
++              pluginsById: new Map(),
++            };
++          }
++          return {
++            environmentId: env.environmentId,
++            label: env.label,
++            online: true,
++            supported: true,
++            loading: false,
++            error: null,
++            pluginsById: new Map(payload.plugins.map((p) => [p.manifest.id, p])),
++          };
++        } catch (err) {
++          return {
++            environmentId: env.environmentId,
++            label: env.label,
++            online: true,
++            supported: true,
++            loading: false,
++            error: err instanceof Error ? err.message : String(err),
++            pluginsById: new Map(),
++          };
++        }
++      }),
++    );
++    setRemoteSnapshots(results);
++  }, [isPrimary, remoteEnvironments]);
 +
 +  const refresh = useCallback(async () => {
 +    if (!targetEnvironmentId) return;
@@ -2149,6 +3851,162 @@ new file mode 100644
 +    void refresh();
 +  }, [refresh]);
 +
++  useEffect(() => {
++    void refreshRemotes();
++  }, [refreshRemotes, remoteEnvKey, autoSyncVersion]);
++
++  const handlePickFolder = async () => {
++    if (canPickLocalFolder) {
++      const picked = await window.desktopBridge
++        ?.pickFolder(sourcePath.trim() ? { initialPath: sourcePath.trim() } : undefined)
++        .catch(() => null);
++      if (typeof picked === "string" && picked.trim().length > 0) {
++        setSourcePath(picked.trim());
++      }
++      return;
++    }
++    folderUploadInputRef.current?.click();
++  };
++
++  const handleBrowserFolderSelected = async (fileList: FileList | null) => {
++    if (!targetEnvironmentId || !fileList || fileList.length === 0) return;
++    setBusy(true);
++    try {
++      const skipSegs = new Set([".git", "node_modules", ".cache", ".DS_Store", "tests", "__tests__"]);
++      const entries: PluginBundleFile[] = [];
++      let manifestId = "";
++      let manifestVersion = "0.0.0";
++      let totalBytes = 0;
++
++      for (const file of Array.from(fileList)) {
++        const rawRel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
++        const parts = rawRel.replaceAll("\\", "/").split("/").filter(Boolean);
++        const relParts = parts.length > 1 ? parts.slice(1) : parts;
++        if (relParts.length === 0) continue;
++        if (relParts.some((seg) => skipSegs.has(seg) || (seg.startsWith(".") && seg !== ".well-known"))) {
++          continue;
++        }
++        const relPath = relParts.join("/");
++        const buf = new Uint8Array(await file.arrayBuffer());
++        totalBytes += buf.byteLength;
++        if (relPath === "plugin.json") {
++          const parsed = JSON.parse(new TextDecoder().decode(buf)) as { id?: string; version?: string };
++          manifestId = typeof parsed.id === "string" ? parsed.id.trim() : "";
++          manifestVersion = typeof parsed.version === "string" ? parsed.version.trim() : "0.0.0";
++        }
++        let binary = "";
++        for (let i = 0; i < buf.byteLength; i += 0x8000) {
++          binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
++        }
++        entries.push({ path: relPath, base64: btoa(binary) });
++      }
++
++      if (!manifestId) {
++        throw new Error("所选文件夹根目录下未找到包含合法 id 的 plugin.json。");
++      }
++      const bundle = {
++        id: manifestId,
++        version: manifestVersion,
++        contentHash: "",
++        totalBytes,
++        files: entries,
++      };
++      let next: PluginBootstrapPayload;
++      try {
++        next = await uploadPluginBundle(targetEnvironmentId, bundle);
++      } catch (err) {
++        if (err instanceof PluginUploadConflictError) {
++          const ok = window.confirm(
++            `目标环境已存在同名软链开发插件 (${manifestId})。\n确定覆盖并转为普通目录吗？`,
++          );
++          if (!ok) return;
++          next = await uploadPluginBundle(targetEnvironmentId, bundle, {
++            forceOverwriteSymlink: true,
++          });
++        } else {
++          throw err;
++        }
++      }
++      setData(next);
++      setSelectedPluginId(manifestId);
++      if (isPrimary) {
++        await syncLocalWebPlugins({ forceReload: true });
++        void refreshRemotes();
++      }
++      toastManager.add({ type: "success", title: `已上传并安装 ${manifestId}` });
++    } catch (err) {
++      toastManager.add({
++        type: "error",
++        title: "上传本地目录失败",
++        description: err instanceof Error ? err.message : String(err),
++      });
++    } finally {
++      setBusy(false);
++      if (folderUploadInputRef.current) folderUploadInputRef.current.value = "";
++    }
++  };
++
++  const handleInstallFromUrl = async (overrideSubdir?: string) => {
++    if (!targetEnvironmentId) return;
++    const url = remoteUrl.trim();
++    const subdir = (overrideSubdir ?? remoteSubdir).trim();
++    if (!url) return;
++    setBusy(true);
++    setSubdirCandidates([]);
++    try {
++      let next: PluginBootstrapPayload & { readonly installedId?: string };
++      try {
++        next = await installPluginFromUrl(targetEnvironmentId, {
++          url,
++          ...(subdir ? { subdir } : {}),
++        });
++      } catch (err) {
++        if (err instanceof PluginUploadConflictError) {
++          const ok = window.confirm(
++            "目标位置已存在同名软链开发目录。\n确定要从该链接下载并覆盖吗？",
++          );
++          if (!ok) return;
++          next = await installPluginFromUrl(targetEnvironmentId, {
++            url,
++            ...(subdir ? { subdir } : {}),
++            forceOverwriteSymlink: true,
++          });
++        } else {
++          throw err;
++        }
++      }
++      setData(next);
++      if (next.installedId) setSelectedPluginId(next.installedId);
++      setRemoteUrl("");
++      setRemoteSubdir("");
++      if (isPrimary) {
++        await syncLocalWebPlugins({ forceReload: true });
++        void refreshRemotes();
++      }
++      toastManager.add({
++        type: "success",
++        title: next.installedId ? `已安装 ${next.installedId}` : "已从链接安装插件",
++      });
++    } catch (err) {
++      if (err instanceof PluginInstallSubdirError) {
++        setSubdirCandidates(err.candidates);
++        toastManager.add({
++          type: "info",
++          title: "检测到多插件仓库",
++          description: "请在下方点击要安装的子目录。",
++        });
++      } else {
++        toastManager.add({
++          type: "error",
++          title: "从链接安装失败",
++          description: err instanceof Error ? err.message : String(err),
++        });
++      }
++    } finally {
++      setBusy(false);
++    }
++  };
++
 +  const runAction = async (
 +    action: "toggle" | "reload" | "config" | "install" | "uninstall",
 +    payload: Record<string, unknown>,
@@ -2158,13 +4016,19 @@ new file mode 100644
 +    if (!targetEnvironmentId) return;
 +    setBusy(true);
 +    try {
++      const prevIds = new Set((data?.plugins ?? []).map((p) => p.manifest.id));
 +      const next = await postPluginHostAction(targetEnvironmentId, action, payload);
 +      setData(next);
++      if (action === "install") {
++        setSourcePath("");
++        const newlyAdded = next.plugins.find((p) => !prevIds.has(p.manifest.id));
++        if (newlyAdded) setSelectedPluginId(newlyAdded.manifest.id);
++      }
 +      if (isPrimary) {
 +        await syncLocalWebPlugins({ forceReload: forceReloadWeb });
++        void refreshRemotes();
 +      }
 +      toastManager.add({ type: "success", title: successTitle });
-+      if (action === "install") setSourcePath("");
 +    } catch (err) {
 +      toastManager.add({
 +        type: "error",
@@ -2176,32 +4040,200 @@ new file mode 100644
 +    }
 +  };
 +
-+  return (
-+    <SettingsPageContainer>
-+      <SettingsSection
-+        title="插件"
-+        description="管理本地与远程环境上的 T3 Code 插件（兼容 plugin.json apiVersion: 1）。"
-+      >
-+        {!targetEnvironmentId ? (
-+          <p className="text-sm text-muted-foreground">当前没有已连接的环境。</p>
-+        ) : unsupported ? (
-+          <div className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">
++  const handleSyncToRemote = async (
++    pluginId: string,
++    pluginName: string,
++    targetEnvId: EnvironmentId,
++    targetLabel: string,
++  ) => {
++    if (!primaryEnvironmentId) return;
++    const key = `${pluginId}:${targetEnvId}`;
++    setSyncingKey(key);
++    try {
++      let nextRemote: PluginBootstrapPayload;
++      try {
++        nextRemote = await syncPluginToEnvironment(primaryEnvironmentId, targetEnvId, pluginId);
++      } catch (err) {
++        if (err instanceof PluginUploadConflictError) {
++          const confirmed = window.confirm(
++            `${targetLabel} 上的「${pluginName}」是软链开发目录。\n确定要用本机副本覆盖并转为普通目录吗？`,
++          );
++          if (!confirmed) return;
++          nextRemote = await syncPluginToEnvironment(primaryEnvironmentId, targetEnvId, pluginId, {
++            forceOverwriteSymlink: true,
++          });
++        } else {
++          throw err;
++        }
++      }
++      clearAutoSyncSymlinkSkipped(pluginId, targetEnvId);
++      setRemoteSnapshots((prev) =>
++        prev.map((snap) =>
++          snap.environmentId === targetEnvId
++            ? {
++                ...snap,
++                online: true,
++                supported: true,
++                loading: false,
++                error: null,
++                pluginsById: new Map(nextRemote.plugins.map((p) => [p.manifest.id, p])),
++              }
++            : snap,
++        ),
++      );
++      toastManager.add({
++        type: "success",
++        title: `已同步 ${pluginName} 到 ${targetLabel}`,
++      });
++    } catch (err) {
++      toastManager.add({
++        type: "error",
++        title: `同步到 ${targetLabel} 失败`,
++        description: err instanceof Error ? err.message : String(err),
++      });
++    } finally {
++      setSyncingKey(null);
++    }
++  };
++
++  const handleSyncAllHybridToOnlineRemotes = async () => {
++    if (!primaryEnvironmentId) return;
++    const targets = remoteSnapshots.filter((snap) => snap.online && snap.supported && !snap.error);
++    if (targets.length === 0 || hybridPlugins.length === 0) return;
++
++    setBulkSyncing(true);
++    let syncedCount = 0;
++    let skippedSymlinks = 0;
++    let failedCount = 0;
++    const updatedByEnv = new Map<EnvironmentId, PluginBootstrapPayload>();
++
++    try {
++      for (const remote of targets) {
++        for (const entry of hybridPlugins) {
++          const remoteEntry = remote.pluginsById.get(entry.manifest.id) ?? null;
++          if (!isRemotePluginOutOfSync(entry, remoteEntry)) continue;
++          if (remoteEntry?.installKind === "symlink") {
++            skippedSymlinks += 1;
++            continue;
++          }
++          try {
++            const nextRemote = await syncPluginToEnvironment(
++              primaryEnvironmentId,
++              remote.environmentId,
++              entry.manifest.id,
++            );
++            clearAutoSyncSymlinkSkipped(entry.manifest.id, remote.environmentId);
++            updatedByEnv.set(remote.environmentId, nextRemote);
++            syncedCount += 1;
++          } catch (err) {
++            if (err instanceof PluginUploadConflictError) {
++              skippedSymlinks += 1;
++            } else {
++              failedCount += 1;
++            }
++          }
++        }
++      }
++
++      if (updatedByEnv.size > 0) {
++        setRemoteSnapshots((prev) =>
++          prev.map((snap) => {
++            const payload = updatedByEnv.get(snap.environmentId);
++            return payload
++              ? {
++                  ...snap,
++                  online: true,
++                  supported: true,
++                  loading: false,
++                  error: null,
++                  pluginsById: new Map(payload.plugins.map((p) => [p.manifest.id, p])),
++                }
++              : snap;
++          }),
++        );
++      }
++
++      if (syncedCount > 0) {
++        const extra: string[] = [];
++        if (skippedSymlinks > 0) extra.push(`跳过 ${skippedSymlinks} 项远端软链`);
++        if (failedCount > 0) extra.push(`${failedCount} 项失败`);
++        toastManager.add({
++          type: failedCount > 0 ? "info" : "success",
++          title: `已同步 ${syncedCount} 项双端插件到在线远端`,
++          ...(extra.length > 0 ? { description: extra.join("，") } : {}),
++        });
++      } else if (skippedSymlinks > 0) {
++        toastManager.add({
++          type: "info",
++          title: `已跳过 ${skippedSymlinks} 项远端软链插件`,
++          description: "如需覆盖远端软链目录，请点击对应项的「覆盖」按钮。",
++        });
++      } else if (failedCount > 0) {
++        toastManager.add({
++          type: "error",
++          title: `批量同步失败（${failedCount} 项）`,
++        });
++      } else {
++        toastManager.add({
++          type: "info",
++          title: "所有在线远端的双端插件均已是最新",
++        });
++      }
++    } finally {
++      setBulkSyncing(false);
++    }
++  };
++
++  if (!targetEnvironmentId) {
++    return (
++      <SettingsPageContainer>
++        <SettingsSection title="插件">
++          <div className="p-4 text-sm text-muted-foreground">当前没有已连接的环境。</div>
++        </SettingsSection>
++      </SettingsPageContainer>
++    );
++  }
++
++  if (unsupported) {
++    return (
++      <SettingsPageContainer>
++        <SettingsSection title="插件">
++          <div className="space-y-1.5 p-4 text-sm text-muted-foreground">
 +            <div className="flex items-center gap-2 font-medium text-foreground">
 +              <BlocksIcon className="size-4" />
 +              该环境未安装插件宿主
 +            </div>
-+            <p className="mt-1 text-xs">
++            <p className="text-xs leading-relaxed">
 +              远程环境 <span className="font-mono">{environment?.label ?? targetEnvironmentId}</span>{" "}
 +              尚未运行 t3-code-plugin 服务端。本机启用的纯前端插件（如侧聊状态）仍会对其会话生效。
 +            </p>
 +          </div>
-+        ) : (
-+          <div className="space-y-4">
-+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
-+              <div className="min-w-0">
-+                <span className="text-muted-foreground">插件目录：</span>
-+                <span className="font-mono">{data?.stateDirPluginsPath ?? "读取中..."}</span>
-+              </div>
++        </SettingsSection>
++      </SettingsPageContainer>
++    );
++  }
++
++  return (
++    <SettingsPageContainer>
++      {/* ===================== 1. 安装插件 ===================== */}
++      <SettingsSection
++        title="安装插件"
++        description={
++          <>
++            <strong className="font-medium text-foreground/85">软链安装</strong>
++            直接指向本地开发目录，修改代码后点击重载即可生效，适合开发调试；
++            <strong className="font-medium text-foreground/85">复制安装</strong>
++            会将插件独立拷贝到插件目录中（从 GitHub / Release zip 安装自动采用此方式），适合稳定使用或移除原目录后继续运行。
++          </>
++        }
++      >
++        <SettingsRow
++          title="插件安装位置"
++          control={
++            <div className="flex flex-wrap items-center gap-2">
++              <span className="max-w-xs truncate font-mono text-xs text-muted-foreground sm:max-w-md">
++                {data?.stateDirPluginsPath ?? "读取中…"}
++              </span>
 +              <Button
 +                size="xs"
 +                variant="outline"
@@ -2212,119 +4244,498 @@ new file mode 100644
 +                全部重载
 +              </Button>
 +            </div>
++          }
++        />
 +
-+            {error ? (
-+              <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
-+                {error}
-+              </div>
-+            ) : null}
++        <div className="space-y-3 px-3 py-3 sm:px-4">
++          <div className="flex flex-wrap items-center justify-between gap-2">
++            <h3 className="text-sm font-medium text-foreground">安装插件</h3>
++            <div className="inline-flex rounded-lg border border-border/70 bg-foreground/[0.04] p-0.5 text-xs">
++              <button
++                type="button"
++                className={cn(
++                  "cursor-pointer rounded-md px-2.5 py-1 transition-colors",
++                  addMode === "local"
++                    ? "bg-background font-medium text-foreground shadow-xs"
++                    : "text-muted-foreground hover:text-foreground",
++                )}
++                onClick={() => setAddMode("local")}
++              >
++                本地目录
++              </button>
++              <button
++                type="button"
++                className={cn(
++                  "cursor-pointer rounded-md px-2.5 py-1 transition-colors",
++                  addMode === "url"
++                    ? "bg-background font-medium text-foreground shadow-xs"
++                    : "text-muted-foreground hover:text-foreground",
++                )}
++                onClick={() => setAddMode("url")}
++              >
++                GitHub / Release zip
++              </button>
++            </div>
++          </div>
 +
-+            <div className="space-y-2 rounded-lg border bg-card p-4">
-+              <div className="text-sm font-medium">添加本地插件</div>
-+              <div className="flex flex-wrap items-center gap-2">
-+                <Input
-+                  className="min-w-64 flex-1 font-mono text-xs"
-+                  placeholder="/home/ke/Desktop/code-chat/t3-code-plugins/plugins/sidechat-status"
-+                  value={sourcePath}
-+                  onChange={(event) => setSourcePath(event.target.value)}
-+                />
++          <input
++            ref={folderUploadInputRef}
++            type="file"
++            className="hidden"
++            multiple
++            {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
++            onChange={(event) => void handleBrowserFolderSelected(event.target.files)}
++          />
++
++          {addMode === "local" ? (
++            <div className="flex flex-wrap items-center gap-2">
++              <Input
++                className="min-w-48 flex-1 font-mono text-xs"
++                placeholder="/path/to/my-plugin"
++                value={sourcePath}
++                onChange={(event) => setSourcePath(event.target.value)}
++                onKeyDown={(event) => {
++                  if (event.key === "Enter" && sourcePath.trim() && !busy) {
++                    void runAction(
++                      "install",
++                      { sourcePath: sourcePath.trim(), mode: installMode },
++                      "已安装插件",
++                      true,
++                    );
++                  }
++                }}
++              />
++              <Button
++                size="sm"
++                variant="outline"
++                disabled={busy}
++                onClick={() => void handlePickFolder()}
++              >
++                <FolderOpenIcon className="size-3.5" />
++                {canPickLocalFolder ? "选择目录…" : "选择目录上传…"}
++              </Button>
++              <div className="relative inline-flex items-center">
 +                <select
-+                  className="h-9 rounded-md border bg-background px-2 text-xs"
++                  aria-label="安装方式"
++                  className="h-8 cursor-pointer appearance-none rounded-[var(--control-radius)] border border-input bg-background pr-7 pl-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-7 dark:bg-input/32"
 +                  value={installMode}
 +                  onChange={(event) =>
 +                    setInstallMode(event.target.value === "copy" ? "copy" : "symlink")
 +                  }
 +                >
-+                  <option value="symlink">软链（开发推荐）</option>
-+                  <option value="copy">复制</option>
++                  <option value="symlink">软链安装</option>
++                  <option value="copy">复制安装</option>
 +                </select>
++                <ChevronDownIcon className="pointer-events-none absolute right-2 size-3.5 text-muted-foreground" />
++              </div>
++              <Button
++                size="sm"
++                disabled={busy || !sourcePath.trim()}
++                onClick={() =>
++                  void runAction(
++                    "install",
++                    { sourcePath: sourcePath.trim(), mode: installMode },
++                    "已安装插件",
++                    true,
++                  )
++                }
++              >
++                <PlusIcon className="size-3.5" />
++                安装
++              </Button>
++            </div>
++          ) : (
++            <div className="space-y-2">
++              <div className="flex flex-wrap items-center gap-2">
++                <Input
++                  className="min-w-52 flex-1 font-mono text-xs"
++                  placeholder="owner/repo 或 https://github.com/.../.zip"
++                  value={remoteUrl}
++                  onChange={(event) => {
++                    setRemoteUrl(event.target.value);
++                    if (subdirCandidates.length > 0) setSubdirCandidates([]);
++                  }}
++                  onKeyDown={(event) => {
++                    if (event.key === "Enter" && remoteUrl.trim() && !busy) {
++                      void handleInstallFromUrl();
++                    }
++                  }}
++                />
++                <Input
++                  className="w-36 font-mono text-xs"
++                  placeholder="子目录（可选）"
++                  value={remoteSubdir}
++                  onChange={(event) => setRemoteSubdir(event.target.value)}
++                />
 +                <Button
 +                  size="sm"
-+                  disabled={busy || !sourcePath.trim()}
-+                  onClick={() =>
-+                    void runAction(
-+                      "install",
-+                      { sourcePath: sourcePath.trim(), mode: installMode },
-+                      "已添加插件",
-+                      true,
-+                    )
-+                  }
++                  disabled={busy || !remoteUrl.trim()}
++                  onClick={() => void handleInstallFromUrl()}
 +                >
-+                  <PlusIcon className="size-3.5" />
-+                  添加
++                  <CloudDownloadIcon className="size-3.5" />
++                  下载并安装
 +                </Button>
 +              </div>
++              {subdirCandidates.length > 0 ? (
++                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-2 text-xs">
++                  <span className="text-muted-foreground">检测到多插件仓库，点击安装：</span>
++                  {subdirCandidates.map((cand) => (
++                    <Button
++                      key={cand}
++                      size="xs"
++                      variant="secondary"
++                      disabled={busy}
++                      onClick={() => {
++                        setRemoteSubdir(cand);
++                        void handleInstallFromUrl(cand);
++                      }}
++                    >
++                      {cand}
++                    </Button>
++                  ))}
++                </div>
++              ) : null}
 +            </div>
++          )}
++        </div>
++      </SettingsSection>
 +
-+            {data && data.plugins.length === 0 && (data.errors?.length ?? 0) === 0 ? (
-+              <div className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
-+                暂无已安装插件。填入本地插件目录点击“添加”，或将插件软链至{" "}
-+                <span className="font-mono">{data.stateDirPluginsPath}</span>。
++      {error ? (
++        <div className="rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs text-destructive">
++          {error}
++        </div>
++      ) : null}
++
++      {/* ===================== 2. 已安装的插件 ===================== */}
++      <SettingsSection
++        title="已安装的插件"
++        variant="plain"
++        titleAction={
++          <Badge variant="outline" size="sm" className="ml-1">
++            {plugins.length} 个
++          </Badge>
++        }
++        headerAction={
++          <Button
++            size="xs"
++            variant="ghost-muted"
++            disabled={loading || busy}
++            onClick={() => {
++              void refresh();
++              if (isPrimary) void refreshRemotes();
++            }}
++          >
++            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
++            刷新状态
++          </Button>
++        }
++      >
++        <div className="@container/plugins space-y-3">
++          {plugins.length === 0 ? (
++            <SettingsGroup divided={false}>
++              <div className="p-6 text-center text-xs text-muted-foreground">
++                暂无已安装插件，可在上方选择本地目录或输入链接安装。
 +              </div>
-+            ) : null}
++            </SettingsGroup>
++          ) : (
++            <SettingsGroup
++              divided={false}
++              className="overflow-hidden @min-[42rem]/plugins:grid @min-[42rem]/plugins:grid-cols-[15.5rem_minmax(0,1fr)]"
++            >
++              <div className="border-b border-border/60 bg-foreground/[0.02] @min-[42rem]/plugins:border-r @min-[42rem]/plugins:border-b-0">
++                <div className="divide-y divide-border/50">
++                  {plugins.map((entry) => {
++                    const isSelected = selectedPlugin?.manifest.id === entry.manifest.id;
++                    const webError = isPrimary ? getClientWebError(entry.manifest.id) : null;
++                    const hasError = Boolean(entry.error ?? webError);
++                    const kindMeta = resolvePluginKindMeta(entry);
++                    const subtitle = hasError
++                      ? "报错"
++                      : entry.enabled
++                        ? `运行中 · ${kindMeta.shortLabel}`
++                        : "已停用";
++                    return (
++                      <div
++                        key={entry.manifest.id}
++                        role="button"
++                        tabIndex={0}
++                        onClick={() => setSelectedPluginId(entry.manifest.id)}
++                        onKeyDown={(event) => {
++                          if (event.key === "Enter" || event.key === " ") {
++                            event.preventDefault();
++                            setSelectedPluginId(entry.manifest.id);
++                          }
++                        }}
++                        className={cn(
++                          "relative flex cursor-pointer items-center justify-between gap-2.5 px-3.5 py-3 transition-colors outline-none hover:bg-foreground/[0.04] focus-visible:bg-foreground/[0.05]",
++                          isSelected &&
++                            "bg-foreground/[0.06] dark:bg-foreground/[0.08] before:absolute before:inset-y-1.5 before:left-0 before:w-[2.5px] before:rounded-r before:bg-primary",
++                        )}
++                      >
++                        <div className="min-w-0 flex-1">
++                          <div className="flex items-baseline gap-1.5">
++                            <span className="truncate text-[13px] font-medium text-foreground">
++                              {entry.manifest.name}
++                            </span>
++                            <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
++                              v{entry.manifest.version}
++                            </span>
++                          </div>
++                          <div
++                            className={cn(
++                              "mt-0.5 truncate text-[11px]",
++                              hasError ? "text-destructive" : "text-muted-foreground",
++                            )}
++                          >
++                            {subtitle}
++                          </div>
++                        </div>
++                        <div
++                          onClick={(event) => event.stopPropagation()}
++                          onKeyDown={(event) => event.stopPropagation()}
++                        >
++                          <Switch
++                            size="sm"
++                            checked={entry.enabled}
++                            disabled={busy}
++                            aria-label={`启用 ${entry.manifest.name}`}
++                            onCheckedChange={(checked) =>
++                              void runAction(
++                                "toggle",
++                                { id: entry.manifest.id, enabled: Boolean(checked) },
++                                checked
++                                  ? `已启用 ${entry.manifest.name}`
++                                  : `已停用 ${entry.manifest.name}`,
++                                true,
++                              )
++                            }
++                          />
++                        </div>
++                      </div>
++                    );
++                  })}
++                </div>
++              </div>
 +
-+            <div className="space-y-3">
-+              {data?.plugins.map((entry) => (
-+                <PluginCard
-+                  key={entry.manifest.id}
-+                  entry={entry}
-+                  isPrimary={isPrimary}
-+                  busy={busy}
-+                  onToggle={(enabled) =>
-+                    void runAction(
-+                      "toggle",
-+                      { id: entry.manifest.id, enabled },
-+                      enabled ? `已启用 ${entry.manifest.name}` : `已禁用 ${entry.manifest.name}`,
-+                      true,
-+                    )
-+                  }
-+                  onReload={() =>
-+                    void runAction(
-+                      "reload",
-+                      { id: entry.manifest.id },
-+                      `已重载 ${entry.manifest.name}`,
-+                      true,
-+                    )
-+                  }
-+                  onUninstall={() =>
-+                    void runAction(
-+                      "uninstall",
-+                      { id: entry.manifest.id },
-+                      `已移除 ${entry.manifest.name}`,
-+                      true,
-+                    )
-+                  }
-+                  onSaveConfig={(config) =>
-+                    void runAction(
-+                      "config",
-+                      { id: entry.manifest.id, config },
-+                      `已保存 ${entry.manifest.name} 配置`,
-+                      true,
-+                    )
-+                  }
-+                />
-+              ))}
-+            </div>
++              <div className="min-w-0">
++                {selectedPlugin ? (
++                  <PluginDetailPane
++                    key={`${selectedPlugin.manifest.id}:${selectedPlugin.revision}`}
++                    entry={selectedPlugin}
++                    isPrimary={isPrimary}
++                    busy={busy}
++                    onReload={() =>
++                      void runAction(
++                        "reload",
++                        { id: selectedPlugin.manifest.id },
++                        `已重载 ${selectedPlugin.manifest.name}`,
++                        true,
++                      )
++                    }
++                    onUninstall={() =>
++                      void runAction(
++                        "uninstall",
++                        { id: selectedPlugin.manifest.id },
++                        `已卸载 ${selectedPlugin.manifest.name}`,
++                        true,
++                      )
++                    }
++                    onSaveConfig={(config, fieldLabel) =>
++                      void runAction(
++                        "config",
++                        { id: selectedPlugin.manifest.id, config },
++                        fieldLabel
++                          ? `已保存「${fieldLabel}」`
++                          : `已保存 ${selectedPlugin.manifest.name} 配置`,
++                        true,
++                      )
++                    }
++                  />
++                ) : null}
++              </div>
++            </SettingsGroup>
++          )}
 +
-+            {data?.errors && data.errors.length > 0 ? (
++          {data?.errors && data.errors.length > 0 ? (
++            <SettingsGroup divided={false} className="border-destructive/40 bg-destructive/5 p-3.5">
 +              <div className="space-y-2">
 +                <div className="text-xs font-medium text-destructive">无法加载的插件目录</div>
 +                {data.errors.map((errEntry) => (
-+                  <div
-+                    key={errEntry.dirName}
-+                    className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs"
-+                  >
-+                    <div className="font-mono font-medium">{errEntry.dirName}</div>
-+                    <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px]">
++                  <div key={errEntry.dirName} className="text-xs">
++                    <div className="font-mono font-medium text-foreground">{errEntry.dirName}</div>
++                    <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px] text-muted-foreground">
 +                      {errEntry.error}
 +                    </pre>
 +                  </div>
 +                ))}
 +              </div>
-+            ) : null}
-+          </div>
-+        )}
++            </SettingsGroup>
++          ) : null}
++        </div>
 +      </SettingsSection>
++
++      {/* ===================== 3. 插件同步情况 ===================== */}
++      {isPrimary ? (
++        <SettingsSection
++          title="插件同步情况"
++          variant="plain"
++          description={
++            <>
++              <strong className="font-medium text-foreground/85">双端（UI + 服务端）</strong>
++              及纯服务端插件包含后端逻辑，在哪个环境运行会话就需要同步到对应远端；
++              <strong className="font-medium text-foreground/85">仅前端（UI）</strong>
++              插件装在本机即可管理全部环境，仅在直接用浏览器访问远端 Web 版时才需要同步。
++            </>
++          }
++        >
++          <div className="space-y-3">
++            <SettingsGroup>
++              <SettingsRow
++                title="双端插件自动同步到远端"
++                description="在启动、远端连线、安装或本机重载时，自动将变更的双端与服务端插件同步到在线远端并热重载（仅同步代码，保留远端配置；远端软链目录将自动跳过）。"
++                control={
++                  <Switch
++                    checked={autoSyncHybrid}
++                    aria-label="双端插件自动同步到远端"
++                    onCheckedChange={(checked) => {
++                      const next = Boolean(checked);
++                      setAutoSyncHybridPlugins(next);
++                      toastManager.add({
++                        type: "info",
++                        title: next ? "已开启双端插件自动同步" : "已关闭双端插件自动同步",
++                      });
++                    }}
++                  />
++                }
++              />
++            </SettingsGroup>
++
++            <SettingsGroup divided={false} className="overflow-hidden">
++              {/* Upper list: Hybrid + Server */}
++              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-foreground/[0.03] px-4 py-2.5">
++                <div className="flex items-center gap-2">
++                  <span className="text-xs font-semibold text-foreground">
++                    双端（UI + 服务端）插件
++                  </span>
++                  <Badge variant="info" size="sm">
++                    {hybridPlugins.length}
++                  </Badge>
++                </div>
++                <Button
++                  size="xs"
++                  variant="outline"
++                  disabled={
++                    busy ||
++                    bulkSyncing ||
++                    hybridPlugins.length === 0 ||
++                    !hasOnlineSupportedRemote
++                  }
++                  onClick={() => void handleSyncAllHybridToOnlineRemotes()}
++                >
++                  {bulkSyncing ? "同步中…" : "全部同步到在线远端"}
++                </Button>
++              </div>
++
++              {hybridPlugins.length === 0 ? (
++                <div className="px-4 py-3 text-xs text-muted-foreground">暂无双端或服务端插件。</div>
++              ) : (
++                <div className="divide-y divide-border/50">
++                  {hybridPlugins.map((entry) => (
++                    <div
++                      key={entry.manifest.id}
++                      className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3"
++                    >
++                      <span className="text-[13px] font-medium text-foreground">
++                        {entry.manifest.name}
++                      </span>
++                      <div className="flex flex-wrap items-center gap-2">
++                        {remoteSnapshots.length === 0 ? (
++                          <span className="text-xs text-muted-foreground">暂无远端环境</span>
++                        ) : (
++                          remoteSnapshots.map((remote) => (
++                            <RemoteSyncPill
++                              key={remote.environmentId}
++                              entry={entry}
++                              remote={remote}
++                              isHybridGroup={true}
++                              autoSyncHybrid={autoSyncHybrid}
++                              busy={busy || bulkSyncing}
++                              syncingKey={syncingKey}
++                              onSync={(envId, label) =>
++                                void handleSyncToRemote(
++                                  entry.manifest.id,
++                                  entry.manifest.name,
++                                  envId,
++                                  label,
++                                )
++                              }
++                            />
++                          ))
++                        )}
++                      </div>
++                    </div>
++                  ))}
++                </div>
++              )}
++
++              {/* Lower list: UI-only */}
++              <div className="flex flex-wrap items-center justify-between gap-2 border-y border-border/60 bg-foreground/[0.03] px-4 py-2.5">
++                <div className="flex items-center gap-2">
++                  <span className="text-xs font-semibold text-foreground">仅前端（UI）插件</span>
++                  <Badge variant="outline" size="sm">
++                    {uiPlugins.length}
++                  </Badge>
++                </div>
++                <span className="text-[11px] text-muted-foreground">
++                  按需手动同步（供直连远端 Web 版）
++                </span>
++              </div>
++
++              {uiPlugins.length === 0 ? (
++                <div className="px-4 py-3 text-xs text-muted-foreground">暂无仅前端插件。</div>
++              ) : (
++                <div className="divide-y divide-border/50">
++                  {uiPlugins.map((entry) => (
++                    <div
++                      key={entry.manifest.id}
++                      className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3"
++                    >
++                      <span className="text-[13px] font-medium text-foreground">
++                        {entry.manifest.name}
++                      </span>
++                      <div className="flex flex-wrap items-center gap-2">
++                        {remoteSnapshots.length === 0 ? (
++                          <span className="text-xs text-muted-foreground">暂无远端环境</span>
++                        ) : (
++                          remoteSnapshots.map((remote) => (
++                            <RemoteSyncPill
++                              key={remote.environmentId}
++                              entry={entry}
++                              remote={remote}
++                              isHybridGroup={false}
++                              autoSyncHybrid={autoSyncHybrid}
++                              busy={busy || bulkSyncing}
++                              syncingKey={syncingKey}
++                              onSync={(envId, label) =>
++                                void handleSyncToRemote(
++                                  entry.manifest.id,
++                                  entry.manifest.name,
++                                  envId,
++                                  label,
++                                )
++                              }
++                            />
++                          ))
++                        )}
++                      </div>
++                    </div>
++                  ))}
++                </div>
++              )}
++            </SettingsGroup>
++          </div>
++        </SettingsSection>
++      ) : null}
 +    </SettingsPageContainer>
 +  );
 +}

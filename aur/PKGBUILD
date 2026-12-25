@@ -3,7 +3,7 @@
 
 pkgname=t3-code-plugin
 pkgver=0.1.17
-pkgrel=2
+pkgrel=4
 pkgdesc='T3 Code desktop application built from source with telemetry stripped and a minimal plugin loader host'
 arch=('x86_64' 'aarch64')
 url='https://github.com/pingdotgg/t3code'
@@ -75,7 +75,7 @@ sha256sums=(
   'e30678dde4d3831b7133cf6e26f00b3b90298a079a415601725c13644d5cfbd2'
   '07f1039cb3e2a3e60dc1cf55e5b7767799437da0818ce99c27bb381c56c38c4c'
   'a2d1a5309416f7bcc30bcded817fa8c3ceafd4433e04b46951d92930cd5cee43'
-  '5cfb4e84b80c766f8f8dcd9e4f92a207ed317b48c1cc7c76af0d930a6c034f8d'
+  'cc022fa039e94999c7ed868812bf8c99dd2d6bf95b098c37ae1b7fedc9447af4'
 )
 
 _t3clean_source_dir() {

@@ -1,4 +1,4 @@
-name: Build & Publish Arch Package
+name: Build & Publish Multi-Platform Packages
 
 on:
   workflow_call:
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional recipe tag to build (e.g. v0.1.17-1; empty = latest master)'
+        description: 'Optional recipe tag to build (e.g. v0.1.17-4; empty = latest master)'
         required: false
         type: string
         default: ''
@@ -32,34 +32,35 @@ permissions:
   attestations: write
 
 concurrency:
-  group: build-arch-pkg
+  group: build-release-pkgs
   cancel-in-progress: false
 
 jobs:
-  build-x86_64:
-    runs-on: ubuntu-latest
-    container:
-      image: archlinux:base-devel
+  meta:
+    name: Resolve Recipe Metadata
+    runs-on: ubuntu-24.04
     outputs:
-      built: ${{ steps.meta.outputs.should_build }}
+      should_build: ${{ steps.meta.outputs.should_build }}
       pkgver: ${{ steps.meta.outputs.pkgver }}
       pkgrel: ${{ steps.meta.outputs.pkgrel }}
+      build_version: ${{ steps.meta.outputs.build_version }}
       tag: ${{ steps.meta.outputs.tag }}
-      pkg_filename: ${{ steps.meta.outputs.pkg_filename }}
+      source_url: ${{ steps.meta.outputs.source_url }}
+      source_sha256: ${{ steps.meta.outputs.source_sha256 }}
+      arch_filename: ${{ steps.meta.outputs.arch_filename }}
+      deb_filename: ${{ steps.meta.outputs.deb_filename }}
+      rpm_filename: ${{ steps.meta.outputs.rpm_filename }}
+      cli_filename: ${{ steps.meta.outputs.cli_filename }}
+      win_filename: ${{ steps.meta.outputs.win_filename }}
       update_pacman_repo: ${{ steps.meta.outputs.update_pacman_repo }}
     steps:
-      - name: Install Arch build tooling
-        run: |
-          set -euo pipefail
-          pacman -Syu --noconfirm --needed git github-cli namcap python sudo
-
       - name: Checkout recipe ref
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || 'master' }}
           fetch-depth: 0
 
-      - name: Resolve recipe metadata and check existing release assets
+      - name: Resolve metadata and check existing release assets
         id: meta
         shell: bash
         env:
@@ -69,8 +70,6 @@ jobs:
           FORCE_PUBLISH: ${{ inputs.force_publish }}
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
           if [[ ! -f PKGBUILD || ! -f .SRCINFO ]]; then
             echo "ERROR: Expected flat AUR recipe files (PKGBUILD, .SRCINFO) at repo root." >&2
             exit 1
@@ -78,8 +77,22 @@ jobs:
 
           pkgver="$(grep -E '^pkgver=' PKGBUILD | head -n 1 | cut -d= -f2- | tr -d "'\"")"
           pkgrel="$(grep -E '^pkgrel=' PKGBUILD | head -n 1 | cut -d= -f2- | tr -d "'\"")"
+          if [[ "${pkgver}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.(.+)$ ]]; then
+            build_version="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}+notelemetry.plugin"
+          else
+            build_version="${pkgver}+notelemetry.plugin"
+          fi
           tag="v${pkgver}-${pkgrel}"
-          pkg_filename="t3-code-plugin-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst"
+
+          source_url="$(grep -E '^\tsource = .*::https://' .SRCINFO | head -n 1 | sed -E 's/^.*::(https:\/\/.*)$/\1/')"
+          source_sha256="$(grep -E '^\tsha256sums = ' .SRCINFO | head -n 1 | awk '{print $3}')"
+          [[ -n "${source_url}" && -n "${source_sha256}" ]] || { echo "ERROR: failed to parse source URL / sha256 from .SRCINFO" >&2; exit 1; }
+
+          arch_filename="t3-code-plugin-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst"
+          deb_filename="t3-code-plugin_${pkgver}-${pkgrel}_amd64.deb"
+          rpm_filename="t3-code-plugin-${pkgver}-${pkgrel}.x86_64.rpm"
+          cli_filename="t3-code-plugin-cli-${pkgver}-${pkgrel}-linux-x64.tar.gz"
+          win_filename="t3-code-plugin-${pkgver}-${pkgrel}-win-x64-setup.exe"
 
           update_pacman_repo="true"
           if [[ -n "${INPUT_TAG}" ]]; then
@@ -94,19 +107,23 @@ jobs:
 
           should_build="true"
           if [[ "${FORCE_PUBLISH}" != "true" ]]; then
-            has_versioned="false"
-            if gh release view "${tag}" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "${pkg_filename}"; then
-              has_versioned="true"
-            fi
+            existing_assets="$(gh release view "${tag}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            all_present="true"
+            for expected in "${arch_filename}" "${deb_filename}" "${rpm_filename}" "${cli_filename}" "${win_filename}"; do
+              if ! printf '%s\n' "${existing_assets}" | grep -Fxq "${expected}"; then
+                all_present="false"
+                break
+              fi
+            done
             has_repo="true"
             if [[ "${update_pacman_repo}" == "true" ]]; then
               has_repo="false"
-              if gh release view "pacman-repo" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "${pkg_filename}"; then
+              if gh release view "pacman-repo" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "${arch_filename}"; then
                 has_repo="true"
               fi
             fi
-            if [[ "${has_versioned}" == "true" && "${has_repo}" == "true" ]]; then
-              echo "==> ${pkg_filename} is already published; skipping build."
+            if [[ "${all_present}" == "true" && "${has_repo}" == "true" ]]; then
+              echo "==> All release assets for ${tag} are already published; skipping build."
               should_build="false"
             fi
           fi
@@ -114,29 +131,57 @@ jobs:
           {
             echo "pkgver=${pkgver}"
             echo "pkgrel=${pkgrel}"
+            echo "build_version=${build_version}"
             echo "tag=${tag}"
-            echo "pkg_filename=${pkg_filename}"
+            echo "source_url=${source_url}"
+            echo "source_sha256=${source_sha256}"
+            echo "arch_filename=${arch_filename}"
+            echo "deb_filename=${deb_filename}"
+            echo "rpm_filename=${rpm_filename}"
+            echo "cli_filename=${cli_filename}"
+            echo "win_filename=${win_filename}"
             echo "update_pacman_repo=${update_pacman_repo}"
             echo "should_build=${should_build}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore build cache
-        if: steps.meta.outputs.should_build == 'true'
+  # ---------------------------------------------------------------------------
+  # 1. Arch Linux / CachyOS / Manjaro (x86_64 .pkg.tar.zst + pacman DB)
+  # ---------------------------------------------------------------------------
+  build-arch-x86_64:
+    name: Arch Linux (x86_64 .pkg.tar.zst)
+    needs: [meta]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch build tooling
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git namcap python sudo
+
+      - name: Checkout recipe ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || 'master' }}
+          fetch-depth: 0
+
+      - name: Restore Arch build cache
         uses: actions/cache@v6
         with:
           path: .ci-cache
-          key: arch-build-x86_64-${{ steps.meta.outputs.pkgver }}-${{ hashFiles('PKGBUILD') }}
+          key: arch-build-x86_64-${{ needs.meta.outputs.pkgver }}-${{ hashFiles('PKGBUILD') }}
           restore-keys: |
-            arch-build-x86_64-${{ steps.meta.outputs.pkgver }}-
+            arch-build-x86_64-${{ needs.meta.outputs.pkgver }}-
             arch-build-x86_64-
 
       - name: Build x86_64 package with makepkg and generate pacman repo DB
-        if: steps.meta.outputs.should_build == 'true'
         shell: bash
         env:
-          PKG_FILENAME: ${{ steps.meta.outputs.pkg_filename }}
+          PKG_FILENAME: ${{ needs.meta.outputs.arch_filename }}
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           useradd -m builder || true
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           chmod 0440 /etc/sudoers.d/builder
@@ -161,11 +206,7 @@ jobs:
             bash -euo pipefail -c 'cd "$1" && makepkg -s --noconfirm' _ "${build_dir}"
 
           built_pkg="${build_dir}/${PKG_FILENAME}"
-          if [[ ! -f "${built_pkg}" ]]; then
-            echo "ERROR: Expected built package '${built_pkg}' not found." >&2
-            ls -la "${build_dir}" >&2
-            exit 1
-          fi
+          [[ -f "${built_pkg}" ]] || { echo "ERROR: Expected built package '${built_pkg}' not found." >&2; exit 1; }
 
           namcap "${built_pkg}" || true
 
@@ -184,8 +225,7 @@ jobs:
 
           rm -rf "${cache_dir}/xdg"
 
-      - name: Upload built package and pacman DB artifact
-        if: steps.meta.outputs.should_build == 'true'
+      - name: Upload Arch package and pacman DB artifact
         uses: actions/upload-artifact@v7
         with:
           name: arch-pkg-x86_64
@@ -193,55 +233,521 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
-    needs: build-x86_64
-    if: needs.build-x86_64.outputs.built == 'true'
-    runs-on: ubuntu-latest
+  # ---------------------------------------------------------------------------
+  # 2. Linux x64: JS Bundle + Headless CLI (.tar.gz) + Debian .deb + Fedora/openSUSE .rpm
+  # ---------------------------------------------------------------------------
+  build-linux-x64:
+    name: Linux x86_64 (.deb, .rpm & CLI .tar.gz)
+    needs: [meta]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - name: Download built package artifact
+      - name: Checkout frozen recipe
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || 'master' }}
+          path: recipe
+
+      - name: Checkout packaging scripts from dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          path: tooling
+          sparse-checkout: |
+            scripts/
+
+      - name: Download and patch upstream T3 Code source
+        env:
+          SOURCE_URL: ${{ needs.meta.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.meta.outputs.source_sha256 }}
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-all-errors -o t3code-src.tar.gz "${SOURCE_URL}"
+          echo "${SOURCE_SHA256}  t3code-src.tar.gz" | sha256sum -c -
+          mkdir -p upstream-extract
+          tar -xzf t3code-src.tar.gz -C upstream-extract
+          src_dir="$(find upstream-extract -maxdepth 1 -mindepth 1 -type d -name 't3code-*' -print -quit)"
+          [[ -n "${src_dir}" ]] || { echo "ERROR: extracted source dir not found" >&2; exit 1; }
+          mv "${src_dir}" upstream-src
+          rm -rf upstream-extract t3code-src.tar.gz
+          cd upstream-src
+          patch -Np1 -i "${GITHUB_WORKSPACE}/recipe/0001-strip-telemetry.patch"
+          patch -Np1 -i "${GITHUB_WORKSPACE}/recipe/0002-linux-build-compat.patch"
+          patch -Np1 -i "${GITHUB_WORKSPACE}/recipe/0003-plugin-loader.patch"
+          rm -f .env .env.local
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libsecret-1-dev libgtk-3-0t64 libnss3 \
+            libasound2t64 libgbm1 imagemagick patchelf rpm dpkg-dev
+
+      - name: Setup Rust (Linux x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Resolve Vite+ version from upstream workspace
+        id: vp_ver
+        run: |
+          ver="$(sed -nE 's/^  vite-plus: ([0-9][^ ]*)$/\1/p' upstream-src/pnpm-workspace.yaml | head -n 1)"
+          echo "version=${ver:-1.9.0}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Vite+ and Node
+        uses: voidzero-dev/setup-vp@v1
+        env:
+          VP_DOWNLOAD_TIMEOUT: "120"
+        with:
+          version: ${{ steps.vp_ver.outputs.version }}
+          node-version-file: upstream-src/package.json
+          cache: false
+          run-install: false
+
+      - name: Restore pnpm store cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.local/share/pnpm/store
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: linux-x64-deps-${{ needs.meta.outputs.pkgver }}-${{ hashFiles('upstream-src/pnpm-lock.yaml') }}
+          restore-keys: |
+            linux-x64-deps-${{ needs.meta.outputs.pkgver }}-
+            linux-x64-deps-
+
+      - name: Cache Linux Rust binaries
+        id: rust_cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            upstream-src/native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor
+            upstream-src/native/kde-snap-shot/target/x86_64-unknown-linux-gnu/release/t3-kde-snap-shot
+            upstream-src/native/hyprland-snap-shot/target/x86_64-unknown-linux-gnu/release/t3-hyprland-snap-shot
+          key: linux-x64-rust-${{ needs.meta.outputs.pkgver }}-${{ hashFiles('upstream-src/native/**/Cargo.lock', 'upstream-src/native/**/Cargo.toml') }}
+
+      - name: Install workspace dependencies and build JS bundle
+        working-directory: upstream-src
+        env:
+          BUILD_VERSION: ${{ needs.meta.outputs.build_version }}
+          T3CODE_TELEMETRY_ENABLED: "false"
+          DO_NOT_TRACK: "1"
+          T3CODE_TELEMETRY_CHANNEL: "dev"
+          T3CODE_WEB_SOURCEMAP: "false"
+          T3CODE_GLIBC_BUILD_CEILING: "2.39"
+        run: |
+          set -euo pipefail
+          vp install --frozen-lockfile
+          node scripts/update-release-package-versions.ts "${BUILD_VERSION}"
+          vp run build:desktop
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
+      - name: Upload shared JS bundle for Windows cross-build
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-bundle
+          path: |
+            upstream-src/apps/server/dist
+            upstream-src/apps/desktop/dist-electron
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build Linux Rust helpers
+        if: steps.rust_cache.outputs.cache-hit != 'true'
+        working-directory: upstream-src
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
+          cargo build --locked --release --manifest-path native/kde-snap-shot/Cargo.toml --target x86_64-unknown-linux-gnu
+          cargo build --locked --release --manifest-path native/hyprland-snap-shot/Cargo.toml --target x86_64-unknown-linux-gnu
+
+      - name: Build and smoke-test Linux x64 standalone CLI archive (also WSL runtime)
+        working-directory: upstream-src
+        env:
+          BUILD_VERSION: ${{ needs.meta.outputs.build_version }}
+          T3CODE_TELEMETRY_ENABLED: "false"
+          DO_NOT_TRACK: "1"
+          T3CODE_TELEMETRY_CHANNEL: "dev"
+        run: |
+          set -euo pipefail
+          node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+          node apps/server/scripts/cli.ts build-exe --verbose
+          mkdir -p "$RUNNER_TEMP/cli-resource-monitor/linux-x64"
+          cp native/resource-monitor/target/x86_64-unknown-linux-gnu/release/t3-resource-monitor \
+            "$RUNNER_TEMP/cli-resource-monitor/linux-x64/t3-resource-monitor"
+          node scripts/build-cli-archive.ts \
+            --platform linux \
+            --arch x64 \
+            --version "${BUILD_VERSION}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+          node scripts/smoke-cli-archive.ts \
+            --archive release-cli/*.tar.gz \
+            --expect-version "${BUILD_VERSION}"
+          python3 "${GITHUB_WORKSPACE}/tooling/scripts/verify-no-telemetry.py" release-cli/*.tar.gz
+
+      - name: Upload Linux CLI archive for Windows WSL runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-linux-x64
+          path: upstream-src/release-cli/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Build Linux desktop unpacked payload and package .deb / .rpm
+        working-directory: upstream-src
+        env:
+          BUILD_VERSION: ${{ needs.meta.outputs.build_version }}
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
+          PKGREL: ${{ needs.meta.outputs.pkgrel }}
+          CLI_FILENAME: ${{ needs.meta.outputs.cli_filename }}
+          T3CODE_TELEMETRY_ENABLED: "false"
+          DO_NOT_TRACK: "1"
+          T3CODE_TELEMETRY_CHANNEL: "dev"
+          T3CODE_GLIBC_BUILD_CEILING: "2.39"
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+          T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS: "true"
+        run: |
+          set -euo pipefail
+          node scripts/build-desktop-artifact.ts \
+            --platform linux \
+            --target dir \
+            --arch x64 \
+            --build-version "${BUILD_VERSION}" \
+            --skip-build \
+            --output-dir out-linux \
+            --verbose
+          python3 "${GITHUB_WORKSPACE}/tooling/scripts/verify-no-telemetry.py" out-linux/linux-unpacked
+
+          mkdir -p "${GITHUB_WORKSPACE}/ci-linux-out"
+          bash "${GITHUB_WORKSPACE}/tooling/scripts/package-linux-deb-rpm.sh" \
+            --payload out-linux/linux-unpacked \
+            --src "${PWD}" \
+            --version "${PKGVER}" \
+            --release "${PKGREL}" \
+            --out "${GITHUB_WORKSPACE}/ci-linux-out"
+
+          cli_src="$(ls release-cli/*.tar.gz | head -n 1)"
+          cp "${cli_src}" "${GITHUB_WORKSPACE}/ci-linux-out/${CLI_FILENAME}"
+          ls -lh "${GITHUB_WORKSPACE}/ci-linux-out"
+
+      - name: Upload Linux .deb, .rpm and CLI artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-deb-rpm-cli-x64
+          path: ci-linux-out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 3. Windows x64 NSIS installer (cross-compiled on ubuntu-24.04 with WSL runtime)
+  # ---------------------------------------------------------------------------
+  build-win-x64:
+    name: Windows x64 (NSIS .exe w/ WSL runtime)
+    needs: [meta, build-linux-x64]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout frozen recipe
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || 'master' }}
+          path: recipe
+
+      - name: Checkout packaging scripts from dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          path: tooling
+          sparse-checkout: |
+            scripts/
+
+      - name: Download and patch upstream T3 Code source
+        env:
+          SOURCE_URL: ${{ needs.meta.outputs.source_url }}
+          SOURCE_SHA256: ${{ needs.meta.outputs.source_sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-all-errors -o t3code-src.tar.gz "${SOURCE_URL}"
+          echo "${SOURCE_SHA256}  t3code-src.tar.gz" | sha256sum -c -
+          mkdir -p upstream-extract
+          tar -xzf t3code-src.tar.gz -C upstream-extract
+          src_dir="$(find upstream-extract -maxdepth 1 -mindepth 1 -type d -name 't3code-*' -print -quit)"
+          mv "${src_dir}" upstream-src
+          rm -rf upstream-extract t3code-src.tar.gz
+          cd upstream-src
+          patch -Np1 -i "${GITHUB_WORKSPACE}/recipe/0001-strip-telemetry.patch"
+          patch -Np1 -i "${GITHUB_WORKSPACE}/recipe/0002-linux-build-compat.patch"
+          patch -Np1 -i "${GITHUB_WORKSPACE}/recipe/0003-plugin-loader.patch"
+          rm -f .env .env.local
+          python3 - <<'PY'
+          import json, pathlib
+
+          pkg_path = pathlib.Path("apps/desktop/package.json")
+          pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+          pkg["productName"] = "T3 Code (Plugin)"
+          pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+
+          script_path = pathlib.Path("scripts/build-desktop-artifact.ts")
+          text = script_path.read_text(encoding="utf-8")
+          text = text.replace("differentialPackage: true,", "differentialPackage: false,", 1)
+          script_path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Setup Rust (Windows MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Windows resource monitor
+        id: win_rm_cache
+        uses: actions/cache@v6
+        with:
+          path: upstream-src/native/resource-monitor/target/x86_64-pc-windows-msvc/release/t3-resource-monitor.exe
+          key: win-x64-rm-${{ needs.meta.outputs.pkgver }}-${{ hashFiles('upstream-src/native/resource-monitor/Cargo.lock', 'upstream-src/native/resource-monitor/Cargo.toml') }}
+
+      - name: Install cargo-xwin
+        if: steps.win_rm_cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.23.1
+
+      - name: Cross-compile Windows t3-resource-monitor.exe
+        if: steps.win_rm_cache.outputs.cache-hit != 'true'
+        working-directory: upstream-src
+        run: |
+          set -euo pipefail
+          cargo xwin build --locked --release \
+            --manifest-path native/resource-monitor/Cargo.toml \
+            --target x86_64-pc-windows-msvc
+
+      - name: Resolve Vite+ version from upstream workspace
+        id: vp_ver
+        run: |
+          ver="$(sed -nE 's/^  vite-plus: ([0-9][^ ]*)$/\1/p' upstream-src/pnpm-workspace.yaml | head -n 1)"
+          echo "version=${ver:-1.9.0}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Vite+ and Node
+        uses: voidzero-dev/setup-vp@v1
+        env:
+          VP_DOWNLOAD_TIMEOUT: "120"
+        with:
+          version: ${{ steps.vp_ver.outputs.version }}
+          node-version-file: upstream-src/package.json
+          cache: false
+          run-install: false
+
+      - name: Restore pnpm and Electron caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.local/share/pnpm/store
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: win-x64-deps-${{ needs.meta.outputs.pkgver }}-${{ hashFiles('upstream-src/pnpm-lock.yaml') }}
+          restore-keys: |
+            win-x64-deps-${{ needs.meta.outputs.pkgver }}-
+            linux-x64-deps-${{ needs.meta.outputs.pkgver }}-
+            win-x64-deps-
+
+      - name: Download shared JS bundle and Linux CLI archive (WSL runtime)
+        uses: actions/download-artifact@v8
+        with:
+          name: js-bundle
+          path: upstream-src/apps
+
+      - name: Download Linux CLI archive for WSL embedding
+        uses: actions/download-artifact@v8
+        with:
+          name: cli-linux-x64
+          path: upstream-src/wsl-runtime
+
+      - name: Cross-build Windows x64 NSIS installer with WSL runtime
+        working-directory: upstream-src
+        env:
+          BUILD_VERSION: ${{ needs.meta.outputs.build_version }}
+          WIN_FILENAME: ${{ needs.meta.outputs.win_filename }}
+          T3CODE_TELEMETRY_ENABLED: "false"
+          DO_NOT_TRACK: "1"
+          T3CODE_TELEMETRY_CHANNEL: "dev"
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set -euo pipefail
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+          vp install --frozen-lockfile --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
+          node scripts/update-release-package-versions.ts "${BUILD_VERSION}"
+
+          wsl_tarball="$(ls wsl-runtime/t3-*-linux-x64.tar.gz | head -n 1)"
+          [[ -f "${wsl_tarball}" ]] || { echo "ERROR: WSL runtime tarball missing" >&2; exit 1; }
+
+          node scripts/build-desktop-artifact.ts \
+            --platform win \
+            --target nsis \
+            --arch x64 \
+            --build-version "${BUILD_VERSION}" \
+            --skip-build \
+            --keep-stage \
+            --wsl-runtime "${PWD}/${wsl_tarball}" \
+            --output-dir out-win \
+            --verbose
+
+          win_unpacked="$(ls -d "${TMPDIR:-/tmp}"/t3code-desktop-win-stage-*/app/dist/win-unpacked | head -n 1)"
+          [[ -d "${win_unpacked}" ]] || { echo "ERROR: staged win-unpacked dir not found" >&2; exit 1; }
+          python3 "${GITHUB_WORKSPACE}/tooling/scripts/verify-no-telemetry.py" "${win_unpacked}"
+
+          exe_built="$(find out-win -maxdepth 1 -type f -name '*.exe' -print -quit)"
+          [[ -n "${exe_built}" && -f "${exe_built}" ]] || { echo "ERROR: built Windows NSIS .exe not found" >&2; ls -la out-win >&2; exit 1; }
+
+          mkdir -p "${GITHUB_WORKSPACE}/ci-win-out"
+          cp "${exe_built}" "${GITHUB_WORKSPACE}/ci-win-out/${WIN_FILENAME}"
+          ls -lh "${GITHUB_WORKSPACE}/ci-win-out"
+
+      - name: Upload Windows x64 installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: win-x64
+          path: ci-win-out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 4. Publish GitHub Release & Rolling pacman-repo
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish GitHub Release & Pacman Repo
+    needs: [meta, build-arch-x86_64, build-linux-x64, build-win-x64]
+    if: needs.meta.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download Arch package artifact
         uses: actions/download-artifact@v8
         with:
           name: arch-pkg-x86_64
           path: dist
 
-      - name: Attest build provenance for package
-        uses: actions/attest-build-provenance@v4
+      - name: Download Linux .deb, .rpm and CLI artifacts
+        uses: actions/download-artifact@v8
         with:
-          subject-path: dist/${{ needs.build-x86_64.outputs.pkg_filename }}
+          name: linux-deb-rpm-cli-x64
+          path: dist
 
-      - name: Attach package to versioned GitHub Release
+      - name: Download Windows x64 installer artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: win-x64
+          path: dist
+
+      - name: Generate unified SHA256SUMS.txt
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.build-x86_64.outputs.tag }}
-          PKGVER: ${{ needs.build-x86_64.outputs.pkgver }}
-          PKGREL: ${{ needs.build-x86_64.outputs.pkgrel }}
-          PKG_FILENAME: ${{ needs.build-x86_64.outputs.pkg_filename }}
+          ARCH_FILENAME: ${{ needs.meta.outputs.arch_filename }}
+          DEB_FILENAME: ${{ needs.meta.outputs.deb_filename }}
+          RPM_FILENAME: ${{ needs.meta.outputs.rpm_filename }}
+          CLI_FILENAME: ${{ needs.meta.outputs.cli_filename }}
+          WIN_FILENAME: ${{ needs.meta.outputs.win_filename }}
         run: |
           set -euo pipefail
-          if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" \
-              --target master \
-              --title "t3-code-plugin ${TAG} (Upstream v${PKGVER})" \
-              --notes "Prebuilt Arch Linux package for **T3 Code v${PKGVER}** (de-telemetrized + plugin loader, \`pkgrel=${PKGREL}\`)."
-          fi
-          gh release upload "${TAG}" \
-            "dist/${PKG_FILENAME}" \
-            "dist/${PKG_FILENAME}.sha256" \
-            --clobber
+          cd dist
+          sha256sum \
+            "${ARCH_FILENAME}" \
+            "${DEB_FILENAME}" \
+            "${RPM_FILENAME}" \
+            "${CLI_FILENAME}" \
+            "${WIN_FILENAME}" > SHA256SUMS-binaries.txt
+          cat SHA256SUMS-binaries.txt
+          ls -lh
 
-      - name: Publish rolling pacman-repo GitHub Release
-        if: needs.build-x86_64.outputs.update_pacman_repo == 'true'
+      - name: Attest build provenance for release packages
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/${{ needs.meta.outputs.arch_filename }}
+            dist/${{ needs.meta.outputs.deb_filename }}
+            dist/${{ needs.meta.outputs.rpm_filename }}
+            dist/${{ needs.meta.outputs.cli_filename }}
+            dist/${{ needs.meta.outputs.win_filename }}
+
+      - name: Attach packages and update notes on versioned GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
-          TAG: ${{ needs.build-x86_64.outputs.tag }}
-          PKGVER: ${{ needs.build-x86_64.outputs.pkgver }}
-          PKGREL: ${{ needs.build-x86_64.outputs.pkgrel }}
-          PKG_FILENAME: ${{ needs.build-x86_64.outputs.pkg_filename }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
+          PKGREL: ${{ needs.meta.outputs.pkgrel }}
+          ARCH_FILENAME: ${{ needs.meta.outputs.arch_filename }}
+          DEB_FILENAME: ${{ needs.meta.outputs.deb_filename }}
+          RPM_FILENAME: ${{ needs.meta.outputs.rpm_filename }}
+          CLI_FILENAME: ${{ needs.meta.outputs.cli_filename }}
+          WIN_FILENAME: ${{ needs.meta.outputs.win_filename }}
+        run: |
+          set -euo pipefail
+          notes_file="$(mktemp)"
+          trap 'rm -f "${notes_file}"' EXIT
+          cat > "${notes_file}" <<EOF
+          Prebuilt packages for **T3 Code v${PKGVER}** (de-telemetrized + plugin loader, \`pkgrel=${PKGREL}\`).
+
+          - Upstream release: https://github.com/pingdotgg/t3code/releases/tag/v${PKGVER}
+          - Coexists side-by-side with official \`t3code\` and \`t3-code-no-telemetry\` (shares \`~/.t3\` data)
+
+          ### Packages (\`x86_64\` / \`x64\`)
+          - **Arch / CachyOS / Manjaro (\`x86_64\`)**: \`sudo pacman -U ${ARCH_FILENAME}\` (or subscribe to the rolling [\`pacman-repo\`](https://github.com/${REPO}/releases/tag/pacman-repo))
+          - **Ubuntu / Debian (\`amd64\`)**: \`sudo apt install ./${DEB_FILENAME}\`
+          - **Fedora / openSUSE (\`x86_64\`)**: \`sudo dnf install ./${RPM_FILENAME}\` (or \`sudo zypper install ./${RPM_FILENAME}\`)
+          - **Linux Headless Server / CLI (\`x64\`)**: extract \`${CLI_FILENAME}\` and run \`./t3\` (standalone Node SEA binary + web client, no host Node/build required)
+          - **Windows (\`x64\`)**: run \`${WIN_FILENAME}\` *(unsigned build with embedded WSL Linux runtime — click "More info → Run anyway" on SmartScreen)*
+
+          ### Binary SHA-256 Checksums
+          \`\`\`text
+          $(cat dist/SHA256SUMS-binaries.txt)
+          \`\`\`
+          EOF
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --target master \
+              --title "t3-code-plugin ${TAG} (Upstream v${PKGVER})" \
+              --notes-file "${notes_file}"
+          fi
+          gh release upload "${TAG}" \
+            "dist/${ARCH_FILENAME}" \
+            "dist/${ARCH_FILENAME}.sha256" \
+            "dist/${DEB_FILENAME}" \
+            "dist/${RPM_FILENAME}" \
+            "dist/${CLI_FILENAME}" \
+            "dist/${WIN_FILENAME}" \
+            "dist/SHA256SUMS-binaries.txt" \
+            --clobber
+          gh release edit "${TAG}" --notes-file "${notes_file}"
+
+      - name: Publish rolling pacman-repo GitHub Release
+        if: needs.meta.outputs.update_pacman_repo == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
+          PKGREL: ${{ needs.meta.outputs.pkgrel }}
+          PKG_FILENAME: ${{ needs.meta.outputs.arch_filename }}
         run: |
           set -euo pipefail
           repo_tag="pacman-repo"
@@ -253,7 +759,7 @@ jobs:
           cat > "${notes_file}" <<EOF
           Prebuilt Arch Linux / CachyOS \`pacman\` repository for **t3-code-plugin** (\`x86_64\`).
 
-          - Current version: **${PKGVER}-${PKGREL}** (recipe release: [\`${TAG}\`](https://github.com/${REPO}/releases/tag/${TAG}))
+          - Current version: **${PKGVER}-${PKGREL}** (release: [\`${TAG}\`](https://github.com/${REPO}/releases/tag/${TAG}))
           - Coexists with: \`t3-code-no-telemetry\` and \`t3code-bin\` (shares \`~/.t3\` data; run one desktop instance at a time)
           - Package SHA-256: \`${pkg_sha}\`
 

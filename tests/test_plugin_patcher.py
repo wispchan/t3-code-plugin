@@ -191,6 +191,18 @@ class PluginPatcherFixtureTests(unittest.TestCase):
                 self.assertIn("new file mode 100644", diff_text)
             for _, rel, _ in EXISTING_FILE_PATCHES:
                 self.assertIn(f"diff --git a/{rel} b/{rel}", diff_text)
+            self.assertIn("rewriteRelativeEsmSpecifiers", diff_text)
+            self.assertIn('action === "bundle"', diff_text)
+            self.assertIn('action === "upload"', diff_text)
+            self.assertIn('action === "install-url"', diff_text)
+            self.assertIn("extractZipBuffer", diff_text)
+            self.assertIn("extractTarBuffer", diff_text)
+            self.assertIn("syncPluginToEnvironment", diff_text)
+            self.assertIn("autoSyncHybridPluginsToRemotes", diff_text)
+            self.assertIn("installPluginFromUrl", diff_text)
+            self.assertIn("pickFolder", diff_text)
+            self.assertIn("插件同步情况", diff_text)
+            self.assertIn("双端插件自动同步到远端", diff_text)
 
             first = patch_plugin_loader(root)
             self.assertTrue(all(item.changed for item in first))
