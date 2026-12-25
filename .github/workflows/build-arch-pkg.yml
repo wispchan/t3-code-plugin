@@ -84,8 +84,8 @@ jobs:
           fi
           tag="v${pkgver}-${pkgrel}"
 
-          source_url="$(grep -E '^\tsource = .*::https://' .SRCINFO | head -n 1 | sed -E 's/^.*::(https:\/\/.*)$/\1/')"
-          source_sha256="$(grep -E '^\tsha256sums = ' .SRCINFO | head -n 1 | awk '{print $3}')"
+          source_url="$(grep -E '^[[:space:]]+source = .*::https://' .SRCINFO | head -n 1 | sed -E 's/^.*::(https:\/\/.*)$/\1/')"
+          source_sha256="$(grep -E '^[[:space:]]+sha256sums = ' .SRCINFO | head -n 1 | awk '{print $3}')"
           [[ -n "${source_url}" && -n "${source_sha256}" ]] || { echo "ERROR: failed to parse source URL / sha256 from .SRCINFO" >&2; exit 1; }
 
           arch_filename="t3-code-plugin-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst"
