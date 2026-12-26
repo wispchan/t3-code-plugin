@@ -1,15 +1,28 @@
 diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/telemetry/AnalyticsService.ts
 --- a/apps/server/src/telemetry/AnalyticsService.ts
 +++ b/apps/server/src/telemetry/AnalyticsService.ts
-@@ -1,111 +1,11 @@
+@@ -1,65 +1,18 @@
 -// T3 ingest retains events and deduplicates retries by UUID.
 -import * as HostProcess from "@t3tools/shared/HostProcess";
--import { isCiEnvironment, isDoNotTrackSet } from "@t3tools/shared/otelEnvironment";
--import type { ClientOs } from "@t3tools/contracts";
+-import { resolveTelemetryStatus } from "@t3tools/shared/otelEnvironment";
+-import { hashTelemetryId } from "@t3tools/shared/telemetryId";
+-import { scrubErrorTag, scrubModelId } from "@t3tools/shared/telemetryScrub";
+-import type { ClientOs } from "@t3tools/contracts/baseSchemas";
++// @t3-no-telemetry-patched
+ import {
+-  sendingTelemetryTier,
+   TelemetryLockedError,
+   type ServerSetTelemetryTierInput,
+   type ServerTelemetryStatus,
+ } from "@t3tools/contracts/server";
+-import {
+-  isTelemetryTierBelow,
+-  type ServerSettingsError,
+-  type TelemetryTier,
+-} from "@t3tools/contracts/settings";
 -import * as Clock from "effect/Clock";
 -import * as Config from "effect/Config";
--import * as ConfigProvider from "effect/ConfigProvider";
-+// @t3-no-telemetry-patched
++import type { ServerSettingsError } from "@t3tools/contracts/settings";
  import * as Context from "effect/Context";
 -import * as SecureRandom from "effect/crypto/SecureRandom";
 -import * as DateTime from "effect/DateTime";
@@ -20,26 +33,47 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -import * as Random from "effect/Random";
 -import * as Ref from "effect/Ref";
 -import * as Result from "effect/Result";
+ import type * as Scope from "effect/Scope";
 -import * as Semaphore from "effect/Semaphore";
+ import * as Stream from "effect/Stream";
+-import * as SubscriptionRef from "effect/SubscriptionRef";
 -import * as HttpClient from "effect/http/HttpClient";
 -import * as HttpClientRequest from "effect/http/HttpClientRequest";
 -import * as HttpClientResponse from "effect/http/HttpClientResponse";
  
 -import packageJson from "../../package.json" with { type: "json" };
 -import * as ServerConfig from "../config.ts";
+-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 -import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
--import { getTelemetryIdentity, type TelemetryOwner } from "./Identify.ts";
+-import * as ServerSettings from "../serverSettings.ts";
+-import { projectEvent } from "./eventProjection.ts";
+-import { getServerOwners, getTelemetryIdentity, type TelemetryOwner } from "./Identify.ts";
 +import type { TelemetryOwner } from "./Identify.ts";
  
+-type SendingTier = Exclude<TelemetryTier, "off">;
+-
 -interface BufferedAnalyticsEvent {
 -  readonly uuid: string;
 -  readonly event: string;
--  readonly properties?: Readonly<Record<string, unknown>>;
+-  /** The tier the event was collected at. It is sent in a batch that declares this tier. */
+-  readonly tier: SendingTier;
+-  readonly properties: Readonly<Record<string, unknown>>;
 -  readonly capturedAt: string;
--  /** Sent under its own id, without the install id, so it links to nothing else. */
--  readonly anonymous?: true;
+-  /** Events without an install ID are sent alone and omit the host context. */
+-  readonly installId: string | null;
 -}
 -
+-/**
+- * An automatic error report: closed codes and app frames, never a message or a stack. Callers
+- * take the frames from the stack with `extractAppStackFrames`.
+- */
+ export interface AnalyticsErrorReport {
+   readonly runtime: "server" | "web" | "desktop";
+   readonly source: string;
+@@ -69,131 +22,32 @@
+   readonly rawModel?: string | undefined;
+ }
+ 
 -interface DeliveryState {
 -  readonly failedBatch: ReadonlyArray<BufferedAnalyticsEvent>;
 -  readonly batchAttempts: number;
@@ -52,6 +86,9 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -const FLUSH_INTERVAL_MS = 10_000;
 -// A hung send would hold the flush lock for the next background flush.
 -const SEND_TIMEOUT = "10 seconds";
+-// One report per error fingerprint in this window; repeats are counted and sent with the next.
+-const ERROR_REPORT_WINDOW_MS = 60 * 60_000;
+-const MAX_ERROR_FINGERPRINTS = 500;
 -// Quit and restart wait for this flush; events it cannot send in time are dropped.
 -const SHUTDOWN_FLUSH_TIMEOUT = "1 second";
 -// A failed batch is tried again until it has failed for this long. Ingest answers 503 when it
@@ -67,6 +104,18 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -// These statuses reject the batch itself; unlike 408/429, retrying cannot help.
 -const REJECTED_BATCH_STATUSES = new Set([400, 401, 413]);
 -
+-const IDLE_DELIVERY: DeliveryState = {
+-  failedBatch: [],
+-  batchAttempts: 0,
+-  firstFailedAt: 0,
+-  failures: 0,
+-  retryAt: 0,
++const DISABLED_TELEMETRY_STATUS: ServerTelemetryStatus = {
++  effectiveTier: "off",
++  configuredTier: "off",
++  lockedBy: "environment",
+ };
+ 
 -/** `random` is in [0, 1). */
 -function retryDelayMs(failures: number, random: number): number {
 -  const ceiling = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** (failures - 1));
@@ -74,13 +123,9 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -}
 -
 -const TelemetryEnvConfig = Config.all({
--  ingestKey: Config.String("T3CODE_TELEMETRY_KEY").pipe(
--    Config.withDefault("phc_XOWci4oZP4VvLiEyrFqkFjP4CZn55mjYYBMREK5Wd6m"),
--  ),
 -  ingestHost: Config.String("T3CODE_TELEMETRY_HOST").pipe(
 -    Config.withDefault("https://ingest.t3.codes"),
 -  ),
--  enabled: Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(Config.option),
 -  flushBatchSize: Config.Number("T3CODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
 -  maxBufferedEvents: Config.Number("T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
 -    Config.withDefault(1_000),
@@ -116,19 +161,53 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
  
  export class AnalyticsService extends Context.Service<
    AnalyticsService,
-@@ -119,11 +19,6 @@
- 
+   {
+-    /** This host's tier and any lock or pause. */
+     readonly status: Effect.Effect<ServerTelemetryStatus>;
+-    /** Emits the status now and after each change, for clients that show it. */
+     readonly statusChanges: Stream.Stream<ServerTelemetryStatus>;
+-
+-    /**
+-     * Whether the event was queued to send. False when telemetry is off or the event is not
+-     * sent at the current tier. Only the fields `eventProjection.ts` lists for the tier are kept.
+-     */
+     readonly record: (
+       event: string,
+       properties?: Readonly<Record<string, unknown>>,
+     ) => Effect.Effect<boolean>;
+-
+-    /** Queues an `error.reported` at Full, once per fingerprint per hour. */
+     readonly recordError: (report: AnalyticsErrorReport) => Effect.Effect<boolean>;
+-
+-    /**
+-     * Saves a telemetry choice on this host unless a policy or the environment locks it. Lowering
+-     * drops what is queued above the new tier. `fleet_sync` can only lower.
+-     */
+     readonly setTier: (
+       input: ServerSetTelemetryTierInput,
+     ) => Effect.Effect<ServerTelemetryStatus, TelemetryLockedError | ServerSettingsError>;
+-
      readonly flush: Effect.Effect<void>;
- 
+-
 -    /**
 -     * Records `install.owner_observed` for each owner of this install that the
 -     * server read itself or a connecting client reported. Each owner is sent once
--     * per server process, so reconnects and repeated reads are free.
+-     * per server process, so reconnects and repeated reads are free. An opt-out forgets them, so
+-     * a link counts again only when its owner is observed afresh.
 -     */
      readonly recordOwners: (
        owners: ReadonlyArray<TelemetryOwner>,
        observedBy: "server" | "client",
-@@ -131,289 +26,13 @@
+     ) => Effect.Effect<void>;
+-
+-    /**
+-     * `recordOwners` for owners that stay observed until the scope closes, such as a connected
+-     * client's. They are observed again when telemetry is turned back on.
+-     */
+     readonly watchOwners: (
+       owners: ReadonlyArray<TelemetryOwner>,
+       observedBy: "server" | "client",
+@@ -201,461 +55,26 @@
    }
  >()("t3/telemetry/AnalyticsService") {}
  
@@ -148,167 +227,201 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -}
 -
  /** @public */
--/** @public */
 -export const make = Effect.gen(function* () {
 -  const telemetryConfig = yield* TelemetryEnvConfig;
+-  // Desktop shell discovery updates this record in place, so it is read again for each status.
 -  const hostEnvironment = yield* HostProcess.Environment;
--  const awaitingShellConsent = hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1";
--  const enabledByDefault = !isCiEnvironment(hostEnvironment);
--  const enabledAtStartup = Option.getOrElse(telemetryConfig.enabled, () => enabledByDefault);
 -  // A managed policy can switch analytics off over the environment, never on.
--  const policyAllows =
--    ManagedPolicy.deniedBy(yield* ManagedPolicy.ManagedPolicy, "telemetry") === undefined;
--  // A cached PATH does not establish consent from the current login shell.
--  const telemetryEnabled = Effect.suspend(() => {
--    if (!enabledAtStartup || !policyAllows || isDoNotTrackSet(hostEnvironment))
--      return Effect.succeed(false);
--    if (!awaitingShellConsent) return Effect.succeed(true);
--    if (hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1")
--      return Effect.succeed(false);
--    const preference = hostEnvironment.T3CODE_TELEMETRY_ENABLED;
--    return Config.Boolean("T3CODE_TELEMETRY_ENABLED").pipe(
--      Config.withDefault(enabledByDefault),
--      Effect.provideService(
--        ConfigProvider.ConfigProvider,
--        ConfigProvider.fromEnv({
--          env: preference === undefined ? {} : { T3CODE_TELEMETRY_ENABLED: preference },
--        }),
+-  const deniedByPolicy = ManagedPolicy.deniedBy(yield* ManagedPolicy.ManagedPolicy, "telemetry");
+-  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+-  // A saved choice that cannot be read never turns telemetry on.
+-  const readSavedTier = Option.match(settings, {
+-    onNone: () => Effect.succeed<TelemetryTier | undefined>(undefined),
+-    onSome: (service) =>
+-      service.getSettings.pipe(
+-        Effect.map((saved): TelemetryTier | undefined => saved.telemetryTier),
+-        Effect.orElseSucceed((): TelemetryTier => "off"),
 -      ),
--      Effect.orElseSucceed(() => false),
--    );
 -  });
+-  const resolveStatus = (configuredTier: TelemetryTier | undefined): ServerTelemetryStatus => {
+-    const status = resolveTelemetryStatus({ env: hostEnvironment, configuredTier, deniedByPolicy });
+-    // A cached PATH does not establish consent from the current login shell.
+-    return hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1" &&
+-      status.effectiveTier !== "off"
+-      ? { ...status, paused: true }
+-      : status;
+-  };
+-  const statusRef = yield* SubscriptionRef.make(resolveStatus(yield* readSavedTier));
 -  const httpClient = yield* HttpClient.HttpClient;
 -  const serverConfig = yield* ServerConfig.ServerConfig;
--  const { distinctId, installId } = yield* getTelemetryIdentity;
+-  // A disabled or paused host has no reason to read or create an install ID.
+-  const identityServices = yield* Effect.context<Effect.Services<typeof getTelemetryIdentity>>();
+-  const identity = yield* Effect.cached(
+-    getTelemetryIdentity.pipe(Effect.provide(identityServices)),
+-  );
 -  const crypto = yield* SecureRandom.SecureRandom;
 -  const bufferRef = yield* Ref.make<ReadonlyArray<BufferedAnalyticsEvent>>([]);
--  const deliveryRef = yield* Ref.make<DeliveryState>({
--    failedBatch: [],
--    batchAttempts: 0,
--    firstFailedAt: 0,
--    failures: 0,
--    retryAt: 0,
--  });
+-  const deliveryRef = yield* Ref.make<DeliveryState>(IDLE_DELIVERY);
 -  const recordedOwnersRef = yield* Ref.make<
 -    Readonly<Record<"server" | "client", ReadonlySet<string>>>
 -  >({ server: new Set(), client: new Set() });
+-  const errorReportsRef = yield* Ref.make<
+-    ReadonlyMap<string, { readonly sentAt: number; readonly suppressed: number }>
+-  >(new Map());
 -  // The background flush and the shutdown flush must not send the same batch at once.
 -  const flushLock = yield* Semaphore.make(1);
--  const clientType = serverConfig.mode === "desktop" ? "desktop-app" : "cli-web-client";
+-  // One tier write at a time, so an older fleet sync cannot land after a newer opt-out.
+-  const setTierLock = yield* Semaphore.make(1);
 -  const hostPlatform = yield* HostProcess.Platform;
 -  const hostArchitecture = yield* HostProcess.Architecture;
 -  const wslDistro = Option.getOrUndefined(
 -    Option.flatMapNullishOr(telemetryConfig.wslDistroName, wslDistroFamily),
 -  );
+-  const releaseContext = {
+-    appVersion: packageJson.version,
+-    channel: ServerConfig.telemetryChannel,
+-  };
+-  const hostContext = {
+-    ...releaseContext,
+-    platform: hostPlatform,
+-    os: serverOsFromNodePlatform(hostPlatform),
+-    arch: hostArchitecture,
+-    ...(wslDistro === undefined ? {} : { wslDistro }),
+-    serverMode: serverConfig.mode,
+-    clientType: serverConfig.mode === "desktop" ? "desktop-app" : "cli-web-client",
+-  };
 -
--  const enqueueBufferedEvent = (
--    uuid: string,
--    event: string,
--    properties: Readonly<Record<string, unknown>> | undefined,
--    anonymous: boolean,
--  ) =>
--    Effect.flatMap(DateTime.now, (now) =>
--      Ref.modify(bufferRef, (current) => {
--        const appended = [
--          ...current,
--          {
--            uuid,
--            event,
--            ...(properties ? { properties } : {}),
--            capturedAt: DateTime.formatIso(now),
--            ...(anonymous ? { anonymous: true as const } : {}),
--          } satisfies BufferedAnalyticsEvent,
--        ];
--
--        const next =
--          appended.length > telemetryConfig.maxBufferedEvents
--            ? appended.slice(appended.length - telemetryConfig.maxBufferedEvents)
--            : appended;
--
--        return [
--          {
--            size: next.length,
--            dropped: next.length !== appended.length,
--          } as const,
--          next,
--        ] as const;
--      }),
--    );
--
--  const sendBatch = Effect.fn("AnalyticsService.sendBatch")(function* (
+-  /** What `events` may still send at `tier`: Full events lose their Full fields at Minimal. */
+-  const fitToTier = (
 -    events: ReadonlyArray<BufferedAnalyticsEvent>,
--  ) {
--    if (!(yield* telemetryEnabled) || !distinctId) return;
+-    tier: TelemetryTier,
+-  ): ReadonlyArray<BufferedAnalyticsEvent> => {
+-    if (tier === "off") return [];
+-    if (tier === "full") return events;
+-    return events.flatMap((event) => {
+-      if (event.tier === "minimal") return [event];
+-      const projected = projectEvent("minimal", event.event, event.properties);
+-      return projected === undefined
+-        ? []
+-        : [{ ...event, tier: "minimal" as const, properties: projected.properties }];
+-    });
+-  };
 -
--    const payload = {
--      api_key: telemetryConfig.ingestKey,
--      batch: events.map((event) => ({
--        uuid: event.uuid,
--        event: event.event,
--        distinct_id: event.anonymous ? event.uuid : distinctId,
--        properties: event.anonymous
--          ? {
--              ...event.properties,
--              $process_person_profile: false,
--              t3CodeVersion: packageJson.version,
--              telemetryChannel: ServerConfig.telemetryChannel,
--            }
--          : {
--              ...event.properties,
--              ...(installId === null ? {} : { installId }),
--              $process_person_profile: false,
--              platform: hostPlatform,
--              wsl: wslDistro,
--              arch: hostArchitecture,
--              t3CodeVersion: packageJson.version,
--              telemetryChannel: ServerConfig.telemetryChannel,
--              clientType,
--              serverOs: serverOsFromNodePlatform(hostPlatform),
--              serverArch: hostArchitecture,
--              serverWslDistro: wslDistro,
--              serverAppVersion: packageJson.version,
--              serverMode: serverConfig.mode,
--            },
--        timestamp: event.capturedAt,
--      })),
--    };
+-  // Counts the reductions so far. Work that began before one, such as a send still waiting for
+-  // its answer or an event being written, compares its count afterwards and is dropped when it
+-  // changed. A tier that is back by then does not bring the work back.
+-  const revoked = { all: 0, full: 0 };
+-  const revokedSince = (before: typeof revoked, tier: SendingTier) =>
+-    revoked.all !== before.all || (tier === "full" && revoked.full !== before.full);
+-  // Owners that stay observed, such as a connected client's. Set below.
+-  let observeOwnersAgain: Effect.Effect<void> = Effect.void;
 -
--    yield* HttpClientRequest.post(`${telemetryConfig.ingestHost}/batch/`).pipe(
--      HttpClientRequest.bodyJson(payload),
+-  /**
+-   * Resolves the status again, with a new saved tier when one is given, and drops what a lower
+-   * tier no longer allows: queued events, the batch waiting for a retry, and at `off` the
+-   * owners already linked.
+-   */
+-  const applyStatus = Effect.fnUntraced(function* (configuredTier?: TelemetryTier) {
+-    const previous = yield* SubscriptionRef.get(statusRef);
+-    const status = resolveStatus(configuredTier ?? previous.configuredTier);
+-    const tier = sendingTelemetryTier(status);
+-    const resumed = sendingTelemetryTier(previous) === "off" && tier !== "off";
+-    if (isTelemetryTierBelow(tier, sendingTelemetryTier(previous))) {
+-      revoked.full += 1;
+-      if (tier === "off") revoked.all += 1;
+-      yield* Ref.update(bufferRef, (events) => fitToTier(events, tier));
+-      // Repeat counts from before the reduction never ride on a later opt-in.
+-      yield* Ref.set(errorReportsRef, new Map());
+-      yield* Ref.update(deliveryRef, (delivery) => {
+-        const failedBatch = fitToTier(delivery.failedBatch, tier);
+-        return failedBatch.length === 0 ? IDLE_DELIVERY : { ...delivery, failedBatch };
+-      });
+-      if (tier === "off") {
+-        yield* Ref.set(recordedOwnersRef, { server: new Set<string>(), client: new Set<string>() });
+-      }
+-    }
+-    if (
+-      status.effectiveTier !== previous.effectiveTier ||
+-      status.configuredTier !== previous.configuredTier ||
+-      status.paused !== previous.paused ||
+-      status.lockedBy !== previous.lockedBy ||
+-      status.lockDetail !== previous.lockDetail
+-    ) {
+-      yield* SubscriptionRef.set(statusRef, status);
+-    }
+-    // After the new status is set, so the observations are recorded at it.
+-    if (resumed) yield* observeOwnersAgain;
+-    // The level can drop while the owners are read, so the caller gets the status as it is now.
+-    return yield* SubscriptionRef.get(statusRef);
+-  });
+-  const syncStatus = applyStatus();
+-  const sendingTier = Effect.map(syncStatus, sendingTelemetryTier);
+-
+-  // A queued settings push can be older than a level set since, so each push reads the saved
+-  // level again under the lock. One read after subscribing covers a change made before it.
+-  const applySavedTier = setTierLock.withPermit(Effect.flatMap(readSavedTier, applyStatus));
+-  if (Option.isSome(settings)) {
+-    const changes = yield* settings.value.subscribeChanges;
+-    yield* applySavedTier;
+-    yield* Stream.runForEach(changes, () => applySavedTier).pipe(Effect.forkScoped);
+-  }
+-
+-  const postEvents = (tier: SendingTier, events: ReadonlyArray<BufferedAnalyticsEvent>) => {
+-    const installId = events[0]?.installId ?? null;
+-    return HttpClientRequest.post(`${telemetryConfig.ingestHost}/v2/events`).pipe(
+-      HttpClientRequest.bodyJson({
+-        schemaVersion: 2,
+-        tier,
+-        installId,
+-        context: installId === null ? releaseContext : hostContext,
+-        events: events.map((event) => ({
+-          uuid: event.uuid,
+-          event: event.event,
+-          timestamp: event.capturedAt,
+-          properties: event.properties,
+-        })),
+-      }),
 -      Effect.flatMap(httpClient.execute),
 -      Effect.flatMap(HttpClientResponse.filterStatusOk),
 -      Effect.timeout(SEND_TIMEOUT),
 -    );
--  });
+-  };
 -
--  // An anonymous event goes out alone, or the ingest could link it to the other events by request.
+-  // A batch holds one tier. Events without an install ID go out alone.
 -  const takeBatch = Ref.modify(bufferRef, (current) => {
--    const next = current.findIndex((event) => event.anonymous);
--    if (next === 0) return [current.slice(0, 1), current.slice(1)] as const;
--    const linked = current.slice(0, next === -1 ? current.length : next);
--    const batch = linked.slice(0, telemetryConfig.flushBatchSize);
--    return [batch, current.slice(batch.length)] as const;
+-    const first = current[0];
+-    if (first === undefined) return [current, current] as const;
+-    let size = 1;
+-    while (
+-      first.installId !== null &&
+-      size < telemetryConfig.flushBatchSize &&
+-      current[size]?.tier === first.tier &&
+-      current[size]?.installId === first.installId
+-    ) {
+-      size += 1;
+-    }
+-    return [current.slice(0, size), current.slice(size)] as const;
 -  });
 -
--  // Back off even after dropping rejected batches so bad API keys cannot drain the queue in a tight loop.
+-  // Back off even after dropping rejected batches so a bad payload cannot drain the queue in a tight loop.
 -  const flush: AnalyticsService["Service"]["flush"] = Effect.gen(function* () {
 -    while (true) {
+-      if ((yield* sendingTier) === "off") return;
 -      const delivery = yield* Ref.get(deliveryRef);
 -      const batch = delivery.failedBatch.length > 0 ? delivery.failedBatch : yield* takeBatch;
--      if (batch.length === 0) {
--        return;
--      }
+-      const first = batch[0];
+-      if (first === undefined) return;
 -
--      const sent = yield* Effect.result(sendBatch(batch));
+-      const before = { ...revoked };
+-      const sent = yield* Effect.result(postEvents(first.tier, batch));
 -      if (Result.isSuccess(sent)) {
--        yield* Ref.set(deliveryRef, {
--          failedBatch: [],
--          batchAttempts: 0,
--          firstFailedAt: 0,
--          failures: 0,
--          retryAt: 0,
--        });
+-        yield* Ref.set(deliveryRef, IDLE_DELIVERY);
 -        continue;
+-      }
+-      // Consent for this batch ended while the request was out, so it is never tried again.
+-      if (revokedSince(before, first.tier)) {
+-        yield* Ref.set(deliveryRef, IDLE_DELIVERY);
+-        return;
 -      }
 -
 -      const now = yield* Clock.currentTimeMillis;
@@ -322,26 +435,19 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -        error.reason._tag === "StatusCodeError" &&
 -        REJECTED_BATCH_STATUSES.has(error.reason.response.status);
 -      if (!rejected && now - firstFailedAt < MAX_BATCH_RETRY_MS) {
--        yield* Ref.set(deliveryRef, {
--          failedBatch: batch,
--          batchAttempts,
--          firstFailedAt,
--          failures,
--          retryAt,
--        });
+-        // Checked again in the write itself: a reduction since the check above drops the batch.
+-        yield* Ref.update(deliveryRef, () =>
+-          revokedSince(before, first.tier)
+-            ? IDLE_DELIVERY
+-            : { failedBatch: batch, batchAttempts, firstFailedAt, failures, retryAt },
+-        );
 -        yield* Effect.logDebug("Failed to send telemetry batch; will retry", {
 -          attempt: batchAttempts,
 -          cause: error,
 -        });
 -        return;
 -      }
--      yield* Ref.set(deliveryRef, {
--        failedBatch: [],
--        batchAttempts: 0,
--        firstFailedAt: 0,
--        failures,
--        retryAt,
--      });
+-      yield* Ref.set(deliveryRef, { ...IDLE_DELIVERY, failures, retryAt });
 -      yield* Effect.logWarning(
 -        rejected
 -          ? "Dropped telemetry batch the endpoint rejected"
@@ -352,7 +458,9 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -    }
 -  }).pipe(flushLock.withPermit);
 -
+-  // Also the only place a finished desktop shell discovery is noticed, so it runs every interval.
 -  const flushWhenDue = Effect.gen(function* () {
+-    yield* syncStatus;
 -    const { retryAt } = yield* Ref.get(deliveryRef);
 -    if ((yield* Clock.currentTimeMillis) >= retryAt) {
 -      yield* flush;
@@ -360,33 +468,130 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -  });
 -
 -  const record: AnalyticsService["Service"]["record"] = Effect.fn("AnalyticsService.record")(
--    function* (event, properties, options) {
--      if (!(yield* telemetryEnabled) || !distinctId) return false;
+-    function* (event, properties) {
+-      const tier = yield* sendingTier;
+-      if (tier === "off") return false;
+-      const projected = projectEvent(tier, event, properties);
+-      if (projected === undefined) return false;
+-      const before = { ...revoked };
+-      const { installId } = yield* identity;
+-      if (installId === null) return false;
 -
 -      // Catch Node UUID defects too; best-effort telemetry drops events without UUIDs.
 -      const uuid = yield* Effect.exit(crypto.uuidV7());
 -      if (Exit.isFailure(uuid)) return false;
 -
--      const enqueueResult = yield* enqueueBufferedEvent(
--        uuid.value,
--        event,
--        properties,
--        options?.anonymous === true,
--      );
--      if (enqueueResult.dropped) {
--        yield* Effect.logDebug("analytics buffer full; dropping oldest event", {
--          size: enqueueResult.size,
--          event,
--        });
+-      const capturedAt = DateTime.formatIso(yield* DateTime.now);
+-      const dropped = yield* Ref.modify(bufferRef, (current) => {
+-        // The tier dropped while this event was being prepared, so it is not queued.
+-        if (revokedSince(before, tier)) return [undefined, current] as const;
+-        const next = [
+-          ...current,
+-          {
+-            uuid: uuid.value,
+-            event,
+-            tier,
+-            capturedAt,
+-            properties: projected.properties,
+-            installId: projected.omitInstallId ? null : installId,
+-          },
+-        ];
+-        const overflow = Math.max(0, next.length - telemetryConfig.maxBufferedEvents);
+-        return [overflow > 0, next.slice(overflow)] as const;
+-      });
+-      if (dropped === undefined) return false;
+-      if (dropped) {
+-        yield* Effect.logDebug("analytics buffer full; dropping oldest event", { event });
 -      }
 -      return true;
 -    },
 -  );
 -
+-  const recordError: AnalyticsService["Service"]["recordError"] = Effect.fn(
+-    "AnalyticsService.recordError",
+-  )(function* (report) {
+-    if ((yield* sendingTier) !== "full") return false;
+-    const appFrames = report.appFrames ?? [];
+-    const errorTag = scrubErrorTag(report.errorTag);
+-    const fingerprint = hashTelemetryId(
+-      [report.runtime, report.source, errorTag, ...appFrames.slice(0, 3)].join("|"),
+-    ).slice(0, 16);
+-    const now = yield* Clock.currentTimeMillis;
+-    const suppressedCount = yield* Ref.modify(errorReportsRef, (reports) => {
+-      const last = reports.get(fingerprint);
+-      const next = new Map(reports);
+-      if (last !== undefined && now - last.sentAt < ERROR_REPORT_WINDOW_MS) {
+-        next.set(fingerprint, { ...last, suppressed: last.suppressed + 1 });
+-        return [undefined, next] as const;
+-      }
+-      // Re-inserting keeps the map in last-sent order, so the first key is the oldest.
+-      next.delete(fingerprint);
+-      if (next.size >= MAX_ERROR_FINGERPRINTS) next.delete(next.keys().next().value!);
+-      next.set(fingerprint, { sentAt: now, suppressed: 0 });
+-      return [last?.suppressed ?? 0, next] as const;
+-    });
+-    if (suppressedCount === undefined) return false;
+-    return yield* record("error.reported", {
+-      runtime: report.runtime,
+-      source: report.source,
+-      errorTag,
+-      fingerprint,
+-      appFrames,
+-      provider: report.provider,
+-      rawModel: report.rawModel === undefined ? undefined : scrubModelId(report.rawModel),
+-      ...(suppressedCount > 0 ? { suppressedCount } : {}),
+-    });
+-  });
+-
+-  const setTier: AnalyticsService["Service"]["setTier"] = Effect.fn("AnalyticsService.setTier")(
+-    function* (input) {
+-      const before = yield* syncStatus;
+-      if (before.lockedBy !== undefined) {
+-        return yield* new TelemetryLockedError({
+-          lockedBy: before.lockedBy,
+-          ...(before.lockDetail === undefined ? {} : { lockDetail: before.lockDetail }),
+-          effectiveTier: before.effectiveTier,
+-        });
+-      }
+-      const saved = Option.isSome(settings) ? yield* settings.value.getSettings : undefined;
+-      const fleetSync = input.source === "fleet_sync";
+-      // A choice older than the one saved here is stale. Device clocks differ, so a tie or an
+-      // unreadable time is not stale, and a stale choice made on this host can still lower.
+-      const given = input.updatedAt ?? DateTime.formatIso(yield* DateTime.now);
+-      const stale = Date.parse(given) < Date.parse(saved?.telemetryTierUpdatedAt ?? "");
+-      // The saved level can be newer than the status: a settings push may still be queued.
+-      const current = saved?.telemetryTier ?? before.configuredTier;
+-      const lowers = isTelemetryTierBelow(input.tier, current);
+-      // Another device's choice only lowers, and only when it has the time the user made it: a
+-      // default is not a choice. Any write raises only when the user reviewed this host for it,
+-      // so a reduction that arrives after a lower choice cannot undo that choice.
+-      const timed = Number.isFinite(Date.parse(input.updatedAt ?? ""));
+-      const raises = isTelemetryTierBelow(current, input.tier);
+-      if (fleetSync ? stale || !lowers || !timed : raises && (stale || input.raise !== true)) {
+-        return before;
+-      }
+-      // The saved time never moves back, so a raise older than it stays stale. A stale reduction
+-      // and one with no time on a host whose clock is behind both keep the saved time.
+-      const savedAt = saved?.telemetryTierUpdatedAt;
+-      const updatedAt =
+-        savedAt != null && Date.parse(given) < Date.parse(savedAt) ? savedAt : given;
+-      if (Option.isSome(settings)) {
+-        yield* settings.value.updateSettings({
+-          telemetryTier: input.tier,
+-          telemetryTierUpdatedAt: updatedAt,
+-        });
+-      }
+-      return yield* applyStatus(input.tier);
+-    },
+-    setTierLock.withPermit,
+-  );
+-
 -  const recordOwners: AnalyticsService["Service"]["recordOwners"] = Effect.fn(
 -    "AnalyticsService.recordOwners",
--  )((owners, observedBy) =>
--    Effect.forEach(
+-  )(function* (owners, observedBy) {
+-    // An owner refused now stays unrecorded, so it is sent when it is next observed.
+-    if ((yield* sendingTier) === "off") return;
+-    yield* Effect.forEach(
 -      owners,
 -      ({ source, ownerId }) =>
 -        Ref.modify(recordedOwnersRef, (recorded) => {
@@ -399,12 +604,63 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -          Effect.flatMap((isNew) =>
 -            isNew
 -              ? record("install.owner_observed", { ownerSource: source, ownerId, observedBy })
--              : Effect.void,
+-              : Effect.succeed(true),
++export const make = Effect.succeed(
++  AnalyticsService.of({
++    status: Effect.succeed(DISABLED_TELEMETRY_STATUS),
++    statusChanges: Stream.make(DISABLED_TELEMETRY_STATUS),
++    record: () => Effect.succeed(false),
++    recordError: () => Effect.succeed(false),
++    setTier: (input) =>
++      input.tier === "off"
++        ? Effect.succeed(DISABLED_TELEMETRY_STATUS)
++        : Effect.fail(
++            new TelemetryLockedError({
++              lockedBy: "environment",
++              effectiveTier: "off",
++            }),
+           ),
+-          // A link that was not queued is not recorded, so its next observation sends it.
+-          Effect.flatMap((queued) =>
+-            queued
+-              ? Effect.void
+-              : Ref.update(recordedOwnersRef, (recorded) => {
+-                  const seen = new Set(recorded[observedBy]);
+-                  seen.delete(`${source}:${ownerId}`);
+-                  return { ...recorded, [observedBy]: seen };
+-                }),
 -          ),
 -        ),
 -      { discard: true },
--    ),
--  );
+-    );
+-  });
+-
+-  const watched = new Set<{
+-    readonly owners: ReadonlyArray<TelemetryOwner>;
+-    readonly observedBy: "server" | "client";
+-  }>();
+-  const watchOwners: AnalyticsService["Service"]["watchOwners"] = (owners, observedBy) =>
+-    Effect.acquireRelease(
+-      Effect.sync(() => {
+-        const entry = { owners, observedBy };
+-        watched.add(entry);
+-        return entry;
+-      }),
+-      (entry) => Effect.sync(() => watched.delete(entry)),
+-    ).pipe(Effect.andThen(recordOwners(owners, observedBy)));
+-
+-  // When collection resumes, nothing is replayed from memory. The linked account is read again,
+-  // and clients that are still connected count as observed now.
+-  const secrets = yield* Effect.serviceOption(ServerSecretStore.ServerSecretStore);
+-  observeOwnersAgain = Effect.gen(function* () {
+-    if (Option.isSome(secrets)) {
+-      const owners = yield* getServerOwners.pipe(
+-        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets.value),
+-      );
+-      yield* recordOwners(owners, "server");
+-    }
+-    for (const { owners, observedBy } of watched) yield* recordOwners(owners, observedBy);
+-  });
 -
 -  yield* Effect.forever(Effect.sleep(FLUSH_INTERVAL_MS).pipe(Effect.andThen(flushWhenDue)), {
 -    disableYield: true,
@@ -414,13 +670,20 @@ diff --git a/apps/server/src/telemetry/AnalyticsService.ts b/apps/server/src/tel
 -    flush.pipe(Effect.timeout(SHUTDOWN_FLUSH_TIMEOUT), Effect.ignore),
 -  );
 -
--  return AnalyticsService.of({ record, flush, recordOwners });
+-  return AnalyticsService.of({
+-    status: syncStatus,
+-    statusChanges: SubscriptionRef.changes(statusRef),
+-    record,
+-    recordError,
+-    setTier,
+-    flush,
+-    recordOwners,
+-    watchOwners,
+-  });
 -});
-+export const make = Effect.succeed(
-+  AnalyticsService.of({
-+    record: () => Effect.succeed(false),
 +    flush: Effect.void,
 +    recordOwners: () => Effect.void,
++    watchOwners: () => Effect.void,
 +  }),
 +);
  
@@ -464,12 +727,26 @@ diff --git a/apps/server/src/telemetry/Identify.ts b/apps/server/src/telemetry/I
 -  },
 -) {
 -  override get message(): string {
--    return `Failed to read anonymous telemetry identity at '${this.filePath}'.`;
+-    return `Failed to read telemetry install ID at '${this.filePath}'.`;
 -  }
  }
  
  export class TelemetryAnonymousIdGenerationError extends Schema.TaggedError<TelemetryAnonymousIdGenerationError>()(
-@@ -60,105 +34,9 @@
+@@ -44,7 +18,7 @@
+   },
+ ) {
+   override get message(): string {
+-    return `Failed to generate telemetry install ID for '${this.filePath}'.`;
++    return `Failed to generate anonymous telemetry identity for '${this.filePath}'.`;
+   }
+ }
+ 
+@@ -56,108 +30,13 @@
+   },
+ ) {
+   override get message(): string {
+-    return `Failed to persist telemetry install ID at '${this.filePath}'.`;
++    return `Failed to persist anonymous telemetry identity at '${this.filePath}'.`;
    }
  }
  
@@ -549,9 +826,8 @@ diff --git a/apps/server/src/telemetry/Identify.ts b/apps/server/src/telemetry/I
  });
  
 -/**
-- * `distinctId` and `installId` are the same hash of a random id kept in the state
-- * directory. Identity never comes from a provider's sign-in files or account. Both
-- * names are sent because the ingest side reads each. Null disables telemetry.
+- * The install ID is the hash of a random ID in the state directory. Identity never
+- * comes from a provider's sign-in files or account. Null disables telemetry.
 - */
 -export const getTelemetryIdentity = upsertAnonymousId.pipe(
 -  Effect.map(hashTelemetryId),
@@ -587,14 +863,27 @@ diff --git a/apps/web/src/connection/platform.ts b/apps/web/src/connection/platf
  import { getMessages, msg } from "gt-react";
  import {
    ClientCapabilities,
-@@ -403,20 +404,9 @@
+@@ -46,7 +47,6 @@
+ import * as FetchHttpClient from "effect/http/FetchHttpClient";
+ 
+ import { APP_VERSION } from "../branding";
+-import { getClientLabs, getClientTelemetryTier } from "../cloud/publicConfig";
+ import { requestSessionStateEffect } from "../environments/primary/auth";
+ import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
+ import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
+@@ -407,24 +407,12 @@
    },
  );
  
 -const ANALYTICS_DEVICE_ID_KEY = "t3code:analytics-device-id";
  
  // Lives as long as this browser profile's site data. Storage can be blocked, which only drops the id.
--const analyticsDevice = {
+ const analyticsDevice = {
+-  enabled: () => {
+-    const tier = getClientTelemetryTier();
+-    return tier !== null && tier !== "off";
+-  },
+-  labs: getClientLabs,
 -  id: Effect.sync(
 -    Option.liftThrowable(() => {
 -      const existing = window.localStorage.getItem(ANALYTICS_DEVICE_ID_KEY);
@@ -604,11 +893,12 @@ diff --git a/apps/web/src/connection/platform.ts b/apps/web/src/connection/platf
 -      return created;
 -    }),
 -  ),
--};
-+const analyticsDevice = { id: Effect.succeed(Option.none<string>()) };
++  enabled: () => false,
++  labs: () => [] as ReadonlyArray<string>,
++  id: Effect.succeed(Option.none<string>()),
+ };
  
- const layerCapabilities = Layer.effectContext(
-   Effect.sync(() => {
+ const PRIMARY_SESSION_CHECK_TIMEOUT = Duration.seconds(3);
 diff --git a/packages/client-runtime/src/authorization/remote.ts b/packages/client-runtime/src/authorization/remote.ts
 --- a/packages/client-runtime/src/authorization/remote.ts
 +++ b/packages/client-runtime/src/authorization/remote.ts
@@ -616,47 +906,141 @@ diff --git a/packages/client-runtime/src/authorization/remote.ts b/packages/clie
 +// @t3-no-telemetry-patched
  import {
    AuthAccessTokenType,
-   type AuthClientPresentationMetadata,
-@@ -53,15 +54,7 @@
-  * Tells the environment, for analytics, which T3 Connect account and device
-  * are connecting, so it can count the environment as theirs.
-  */
--export const readClientOwnerParams = Effect.gen(function* () {
+   AuthEnvironmentBootstrapTokenType,
+@@ -9,7 +10,6 @@
+ } from "@t3tools/contracts/auth";
+ import type { ClientConnectionMethod } from "@t3tools/contracts/baseSchemas";
+ import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
+-import { hashTelemetryId } from "@t3tools/shared/telemetryId";
+ import * as Effect from "effect/Effect";
+ import * as Option from "effect/Option";
+ import * as Redacted from "effect/Redacted";
+@@ -59,87 +59,22 @@
+ ] as const;
+ 
+ /** Only analytics uses these fields. A remote host can have a different telemetry level. */
+-export const appendClientAnalyticsParams = Effect.fnUntraced(function* (
+-  url: URL,
+-  clientMetadata: AuthClientPresentationMetadata | undefined,
+-  connectionMethod?: ClientConnectionMethod,
+-) {
+-  const analytics = yield* ClientCapabilities.AnalyticsDevice;
+-  if (analytics.enabled?.() === false) return;
+-  const set = (name: (typeof CLIENT_ANALYTICS_PARAMS)[number], value: string) =>
+-    url.searchParams.set(name, value);
 -  const session = yield* Effect.serviceOption(ClientCapabilities.CloudSession);
 -  const account = Option.isSome(session) ? yield* session.value.identity : Option.none();
--  const device = yield* (yield* ClientCapabilities.AnalyticsDevice).id;
--  return {
--    ...(Option.isSome(account) ? { connect: hashTelemetryId(account.value.accountId) } : {}),
--    ...(Option.isSome(device) ? { device: hashTelemetryId(device.value) } : {}),
--  } satisfies ClientOwnerParams;
+-  const device = yield* analytics.id;
+-  // The user may have turned telemetry off while the device read secure storage.
+-  if (analytics.enabled?.() === false) return;
+-
+-  if (clientMetadata?.surface) {
+-    set("clientSurface", clientMetadata.surface);
+-  }
+-  if (clientMetadata?.appVersion) {
+-    set("clientAppVersion", clientMetadata.appVersion);
+-  }
+-  if (clientMetadata?.deviceType) {
+-    const deviceType =
+-      clientMetadata.deviceType === "mobile"
+-        ? "phone"
+-        : clientMetadata.deviceType === "desktop" || clientMetadata.deviceType === "tablet"
+-          ? clientMetadata.deviceType
+-          : "unknown";
+-    set("clientDeviceType", deviceType);
+-  }
+-  if (clientMetadata?.os) {
+-    set("clientOs", clientMetadata.os);
+-  }
+-  if (clientMetadata?.surface === "web") {
+-    if (clientMetadata.webDeployment) {
+-      set("clientWebDeployment", clientMetadata.webDeployment);
+-    }
+-    if (clientMetadata.browser) {
+-      set("clientBrowser", clientMetadata.browser);
+-    }
+-  }
+-  if (clientMetadata?.surface === "mobile") {
+-    if (clientMetadata.osMajorVersion !== undefined) {
+-      set("clientOsMajorVersion", String(clientMetadata.osMajorVersion));
+-    }
+-    if (clientMetadata.deviceModel) {
+-      set("clientDeviceModel", clientMetadata.deviceModel);
+-    }
+-  }
+-  if (connectionMethod) {
+-    set("connectionMethod", connectionMethod);
+-  }
+-  const labs = analytics.labs?.() ?? [];
+-  if (labs.length > 0) {
+-    set("clientLabs", labs.join(","));
+-  }
+-  if (Option.isSome(account)) {
+-    set("clientOwner", hashTelemetryId(account.value.accountId));
+-  }
+-  if (Option.isSome(device)) {
+-    set("clientDevice", hashTelemetryId(device.value));
+-  }
 -});
-+export const readClientOwnerParams: Effect.Effect<ClientOwnerParams> = Effect.succeed({});
++export const appendClientAnalyticsParams = (
++  _url: URL,
++  _clientMetadata: AuthClientPresentationMetadata | undefined,
++  _connectionMethod?: ClientConnectionMethod,
++) => Effect.void;
  
- export const appendClientConnectionParams = (
-   url: URL,
+ /**
+  * A socket URL as this device's telemetry level allows it now. The level can drop between the
+  * time the URL is built and the time the socket opens.
+  */
+-export const currentClientAnalyticsParams = Effect.fnUntraced(function* (socketUrl: string) {
+-  const analytics = yield* ClientCapabilities.AnalyticsDevice;
+-  const url = new URL(socketUrl);
+-  if (analytics.enabled?.() === false) {
++export const currentClientAnalyticsParams = (socketUrl: string) =>
++  Effect.sync(() => {
++    const url = new URL(socketUrl);
+     for (const name of CLIENT_ANALYTICS_PARAMS) url.searchParams.delete(name);
+-  } else {
+-    // The toggles can change after the URL is built, so the list is the current one.
+-    const labs = analytics.labs?.() ?? [];
+-    if (labs.length > 0) url.searchParams.set("clientLabs", labs.join(","));
+-    else url.searchParams.delete("clientLabs");
+-  }
+-  return url.toString();
+-});
++    return url.toString();
++  });
+ 
+ export const exchangeRemoteDpopAccessToken = Effect.fn(
+   "clientRuntime.authorization.exchangeRemoteDpopAccessToken",
 diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTracing.ts
 --- a/packages/shared/src/relayTracing.ts
 +++ b/packages/shared/src/relayTracing.ts
-@@ -1,14 +1,10 @@
+@@ -1,19 +1,10 @@
 -import * as Cause from "effect/Cause";
+-import * as Clock from "effect/Clock";
 -import * as ConfigProvider from "effect/ConfigProvider";
 +// @t3-no-telemetry-patched
  import * as Context from "effect/Context";
 -import * as Effect from "effect/Effect";
 -import * as Exit from "effect/Exit";
--import { identity } from "effect/Function";
 +import type * as Effect from "effect/Effect";
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
+-import * as Scope from "effect/Scope";
 -import * as Tracer from "effect/Tracer";
--import { HttpClient, HttpClientResponse } from "effect/http";
--import { OtlpSerialization, OtlpTracer } from "effect/observability";
+-import * as HttpClient from "effect/http/HttpClient";
+-import * as HttpClientResponse from "effect/http/HttpClientResponse";
+-import * as OtlpExporter from "effect/observability/OtlpExporter";
+-import * as OtlpSerialization from "effect/observability/OtlpSerialization";
+-import * as OtlpTracer from "effect/observability/OtlpTracer";
+-import { scrubErrorTag } from "./telemetryScrub.ts";
 +import type * as Tracer from "effect/Tracer";
 +import type { HttpClient } from "effect/http";
  
  export interface RelayClientTracingConfig {
    readonly tracesUrl: string;
-@@ -33,178 +29,22 @@
+@@ -38,290 +29,34 @@
    },
  ) {}
  
@@ -696,13 +1080,15 @@ diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTrac
 -      }),
 -    ),
 -  );
--
++export const withLocalTracing = <A, E, R>(
++  effect: Effect.Effect<A, E, R>,
++): Effect.Effect<A, E, R> => effect;
+ 
 -// Relay exports keep error types. Messages and stacks can contain customer data.
 -function traceSafeError(value: unknown, seen = new WeakSet<object>()): Error {
--  const name =
--    typeof value === "object" && value !== null && "name" in value && typeof value.name === "string"
--      ? value.name
--      : "Error";
+-  const name = scrubErrorTag(
+-    typeof value === "object" && value !== null && "name" in value ? value.name : undefined,
+-  );
 -
 -  let cause: Error | undefined;
 -  if (typeof value === "object" && value !== null && !seen.has(value)) {
@@ -716,8 +1102,10 @@ diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTrac
 -  error.name = name;
 -  error.stack = cause ? `${name}\nCaused by: ${cause.stack}` : name;
 -  return error;
--}
--
++export function nonInterferingTracer(delegate: Tracer.Tracer): Tracer.Tracer {
++  return delegate;
+ }
+ 
 -function traceSafeExit(exit: Exit.Exit<unknown, unknown>): Exit.Exit<unknown, unknown> {
 -  if (Exit.isSuccess(exit)) {
 -    return exit;
@@ -735,8 +1123,11 @@ diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTrac
 -      }),
 -    ),
 -  );
--}
--
++export interface RelayTracingConsent {
++  readonly current: () => number | null;
++  readonly update: () => void;
+ }
+ 
 -// Relay-traced requests can target a user's machine, including over LAN or Tailscale.
 -const REQUEST_ADDRESS_ATTRIBUTES = new Set([
 -  "url.full",
@@ -744,19 +1135,45 @@ diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTrac
 -  "server.address",
 -  "server.port",
 -]);
-+export const withLocalTracing = <A, E, R>(
-+  effect: Effect.Effect<A, E, R>,
-+): Effect.Effect<A, E, R> => effect;
- 
- export function nonInterferingTracer(delegate: Tracer.Tracer): Tracer.Tracer {
+-
+-const SECOND_NS = 1_000_000_000n;
+-const MAX_SPAN_AGE_NS = 24n * 60n * 60n * SECOND_NS;
+-
+-/** The default clock uses device time. {@link layer} supplies a clock calibrated from upload responses. */
+-export function nonInterferingTracer(
+-  delegate: Tracer.Tracer,
+-  time = relayClock(Clock.Clock.defaultValue()),
+-): Tracer.Tracer {
 -  return Tracer.make({
 -    span(options) {
--      const span = delegate.span(options);
+-      // Measure age on the device clock before applying the server offset to both endpoints.
+-      const ticks = time.monotonicNanos();
+-      const local = time.localNanos();
+-      const started = time.now(ticks, local);
+-      const originalStart = options.startTime ?? 0n;
+-      const age = local - originalStart;
+-      const startTime =
+-        originalStart <= 0n || age < 0n || age > MAX_SPAN_AGE_NS ? started : started - age;
+-      const shift = startTime - originalStart;
+-      const span = delegate.span(
+-        startTime === options.startTime ? options : { ...options, startTime },
+-      );
 -      const end = span.end.bind(span);
 -      const attribute = span.attribute.bind(span);
 -      span.end = (endTime, exit) => {
 -        try {
--          end(endTime, traceSafeExit(exit));
+-          // Use the same shift for both ends, including Effect's 0/0 when timing is disabled.
+-          let safeEnd = (endTime ?? 0n) + shift;
+-          // Monotonic time can pause during suspend, so accept the wall clock when it is later.
+-          const ticksNow = time.monotonicNanos();
+-          const elapsed = started + (ticksNow - ticks);
+-          const wall = time.now(ticksNow);
+-          const finished = wall > elapsed ? wall : elapsed;
+-          if (safeEnd < startTime || safeEnd > finished) {
+-            safeEnd = finished < startTime ? startTime : finished;
+-          }
+-          if (shift !== 0n || safeEnd !== endTime) attribute("t3code.timestamp_corrected", true);
+-          end(safeEnd, traceSafeExit(exit));
 -        } catch {}
 -      };
 -      span.attribute = (key, value) => {
@@ -770,44 +1187,94 @@ diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTrac
 -  });
 -}
 -
--/** A batch queued before an opt-out is dropped when its turn to be sent comes. */
--const layerSendWhile = (isEnabled: () => boolean) =>
--  Layer.effect(
--    HttpClient.HttpClient,
--    Effect.map(
--      HttpClient.HttpClient,
--      HttpClient.transform((send, request) =>
--        isEnabled()
--          ? send
--          : Effect.succeed(
--              HttpClientResponse.fromWeb(request, new Response(null, { status: 202 })),
--            ),
--      ),
--    ),
--  );
--
--/** Spans started while `isEnabled` says no stay local instead of being exported. */
--function gatedTracer(delegate: Tracer.Tracer, isEnabled: () => boolean): Tracer.Tracer {
--  return Tracer.make({
--    span: (options) => (isEnabled() ? delegate.span(options) : Tracer.nativeTracer.span(options)),
--    ...(delegate.context ? { context: delegate.context } : {}),
--  });
-+  return delegate;
+-function relayClock(clock: Clock.Clock) {
+-  let correction: { originNs: bigint; offsetNs: bigint; maxOffsetNs: bigint } | undefined;
++export function makeConsent(_isAllowed: () => boolean): RelayTracingConsent {
+   return {
+-    monotonicNanos: () => clock.monotonicTimeNanosUnsafe(),
+-    localNanos: () => clock.currentTimeNanosUnsafe(),
+-    now(ticks: bigint, local = clock.currentTimeNanosUnsafe()) {
+-      if (!correction) return local;
+-      const drift = local - ticks - correction.originNs;
+-      if (drift <= -SECOND_NS || drift >= SECOND_NS) {
+-        if (drift >= correction.offsetNs - SECOND_NS && drift <= correction.maxOffsetNs) {
+-          correction = undefined;
+-          return local;
+-        }
+-        // Sleep can explain a forward jump, but a backward step changes the remaining skew.
+-        if (drift < 0n) {
+-          correction.offsetNs -= drift;
+-          correction.maxOffsetNs -= drift;
+-        }
+-        correction.originNs = local - ticks;
+-      }
+-      return local + correction.offsetNs;
+-    },
+-    observe(response: HttpClientResponse.HttpClientResponse, sentMs: number) {
+-      const date = response.headers.date;
+-      if (response.status < 200 || response.status >= 300 || !date) return;
+-      const serverMs = Date.parse(date);
+-      const receivedMs = clock.currentTimeMillisUnsafe();
+-      // A device can sleep during an upload. Don't learn a stale Date on resume.
+-      if (receivedMs < sentMs || receivedMs - sentMs > 30_000) return;
+-      if (!Number.isFinite(serverMs) || serverMs < Date.UTC(2025, 0, 1)) return;
+-      // HTTP Date is truncated to seconds and can be generated anywhere in the round trip.
+-      const offsetMs = serverMs - receivedMs;
+-      const maxOffsetMs = serverMs + 1_000 - sentMs;
+-      if (offsetMs < 1_000 && maxOffsetMs > -1_000) {
+-        correction = undefined;
+-        return;
+-      }
+-      correction = {
+-        originNs: BigInt(receivedMs) * 1_000_000n - clock.monotonicTimeNanosUnsafe(),
+-        offsetNs: BigInt(offsetMs) * 1_000_000n,
+-        maxOffsetNs: BigInt(maxOffsetMs) * 1_000_000n,
+-      };
+-    },
++    current: () => null,
++    update: () => {},
+   };
  }
  
- export function layer(
--  config: RelayClientTracingConfig | null,
--  resource: RelayClientTracingResource,
--  options?: { readonly isEnabled?: () => boolean },
+-/**
+- * Whether relay traces may leave, as numbered intervals. An interval ends for good when consent
+- * is withdrawn, so nothing recorded in it can be sent after consent returns.
+- */
+-export interface RelayTracingConsent {
+-  /** The current interval, or null while tracing is not allowed. */
+-  readonly current: () => number | null;
+-  /** Call right after an input of `isAllowed` changes, so a short opt-out is not missed. */
+-  readonly update: () => void;
++export function layer(
 +  _config: RelayClientTracingConfig | null,
 +  _resource: RelayClientTracingResource,
-+  _options?: { readonly isEnabled?: () => boolean },
- ): Layer.Layer<never, never, HttpClient.HttpClient> {
++  _options?: { readonly isEnabled?: () => boolean; readonly consent?: RelayTracingConsent },
++): Layer.Layer<never, never, HttpClient.HttpClient> {
++  return Layer.succeed(RelayClientTracer, Option.none());
+ }
+-
+-export function makeConsent(isAllowed: () => boolean): RelayTracingConsent {
+-  let interval = 0;
+-  // Every denied read ends the interval, so an input changed without `update` still counts.
+-  const current = () => {
+-    if (isAllowed()) return interval;
+-    interval += 1;
+-    return null;
+-  };
+-  return { current, update: current };
+-}
+-
+-export function layer(
+-  config: RelayClientTracingConfig | null,
+-  resource: RelayClientTracingResource,
+-  options?: { readonly consent?: RelayTracingConsent },
+-): Layer.Layer<never, never, HttpClient.HttpClient> {
 -  if (config === null) {
 -    return Layer.succeed(RelayClientTracer, Option.none());
 -  }
+-  const consent = options?.consent ?? { current: () => 0, update: () => {} };
 -
--  const layerTracer = OtlpTracer.layer({
+-  const makeTracer = OtlpTracer.make({
 -    url: config.tracesUrl,
 -    headers: {
 -      Authorization: `Bearer ${config.tracesToken}`,
@@ -826,24 +1293,62 @@ diff --git a/packages/shared/src/relayTracing.ts b/packages/shared/src/relayTrac
 -      },
 -    },
 -  }).pipe(
--    Layer.provide(OtlpSerialization.layerJson),
 -    // An operator's OTEL_RESOURCE_ATTRIBUTES describe their machines for their own receiver.
--    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({}))),
--    options?.isEnabled ? Layer.provide(layerSendWhile(options.isEnabled)) : identity,
+-    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord({})),
 -  );
 -
 -  return Layer.effect(
 -    RelayClientTracer,
--    Tracer.Tracer.pipe(
--      Effect.map(nonInterferingTracer),
--      Effect.map((tracer) =>
--        options?.isEnabled ? gatedTracer(tracer, options.isEnabled) : tracer,
--      ),
--      Effect.asSome,
--    ),
--  ).pipe(Layer.provide(layerTracer));
-+  return Layer.succeed(RelayClientTracer, Option.none());
- }
+-    Effect.gen(function* () {
+-      const context = yield* Effect.context<
+-        HttpClient.HttpClient | OtlpExporter.Flusher | OtlpSerialization.OtlpSerialization
+-      >();
+-      const layerScope = yield* Effect.scope;
+-      const client = Context.get(context, HttpClient.HttpClient);
+-      const clock = yield* Clock.Clock;
+-      const time = relayClock(clock);
+-
+-      // One exporter per interval. Its queue, sends and retries leave only while its interval
+-      // is the current one, so an opt-out drops them even when consent returns before they run.
+-      let exporter: { readonly interval: number; readonly tracer: Tracer.Tracer } | undefined;
+-      let exporterScope: Scope.Closeable | undefined;
+-      const tracerFor = (interval: number) => {
+-        if (exporter?.interval === interval) return exporter.tracer;
+-        if (exporterScope) Effect.runForkWith(context)(Scope.close(exporterScope, Exit.void));
+-        exporterScope = Scope.forkUnsafe(layerScope);
+-        const gatedClient = HttpClient.transform(client, (send, request) => {
+-          if (consent.current() !== interval) {
+-            return Effect.succeed(
+-              HttpClientResponse.fromWeb(request, new Response(null, { status: 202 })),
+-            );
+-          }
+-          const sentMs = clock.currentTimeMillisUnsafe();
+-          return Effect.tap(send, (response) => Effect.sync(() => time.observe(response, sentMs)));
+-        });
+-        const tracer = makeTracer.pipe(
+-          Effect.map((delegate) => nonInterferingTracer(delegate, time)),
+-          Effect.provideService(Scope.Scope, exporterScope),
+-          Effect.provideService(HttpClient.HttpClient, gatedClient),
+-          Effect.runSyncWith(context),
+-        );
+-        exporter = { interval, tracer };
+-        return tracer;
+-      };
+-
+-      return Option.some(
+-        Tracer.make({
+-          // Spans started without consent stay local.
+-          span: (spanOptions) => {
+-            const interval = consent.current();
+-            return interval === null
+-              ? Tracer.nativeTracer.span(spanOptions)
+-              : tracerFor(interval).span(spanOptions);
+-          },
+-        }),
+-      );
+-    }),
+-  ).pipe(Layer.provide(Layer.mergeAll(OtlpSerialization.layerJson, OtlpExporter.layerFlusher)));
+-}
 diff --git a/apps/desktop/src/updates/DesktopUpdatePolicy.ts b/apps/desktop/src/updates/DesktopUpdatePolicy.ts
 --- a/apps/desktop/src/updates/DesktopUpdatePolicy.ts
 +++ b/apps/desktop/src/updates/DesktopUpdatePolicy.ts
@@ -872,8 +1377,17 @@ diff --git a/apps/web/src/cloud/publicConfig.ts b/apps/web/src/cloud/publicConfi
  import {
    clerkFrontendApiHostnameFromPublishableKey,
    relayClerkTokenOptions,
-@@ -89,50 +90,16 @@
-   return serverRelayTelemetry ?? (isHostedStaticApp() ? true : null);
+@@ -110,58 +111,19 @@
+ export const getClientLabs = () => (clientTelemetryTier === "full" ? readClientLabs() : []);
+ 
+ export function relayTelemetryEnabled(): boolean | null {
+-  if (typeof window === "undefined") return true;
+-  if (window.desktopBridge) {
+-    desktopRelayTelemetry ??= window.desktopBridge.getRelayTelemetryEnabled();
+-    return desktopRelayTelemetry;
+-  }
+-  return serverRelayTelemetry ?? (isHostedStaticApp() ? true : null);
++  return false;
  }
  
 -export function resolveRelayTracingConfig() {

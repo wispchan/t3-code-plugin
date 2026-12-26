@@ -2,18 +2,18 @@ diff --git a/packages/client-runtime/src/state/pluginHooks.ts b/packages/client-
 new file mode 100644
 --- /dev/null
 +++ b/packages/client-runtime/src/state/pluginHooks.ts
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,93 @@
 +// @t3-plugin-loader-patched
 +import type { EnvironmentThreadShell } from "./models.ts";
 +
 +export interface PluginThreadActivity {
-+  readonly working?: boolean;
-+  readonly onlyWorking?: boolean;
-+  readonly label?: string;
-+  readonly startedAt?: string | null;
-+  readonly runningCount?: number;
-+  readonly unseenCount?: number;
-+  readonly badgeLabel?: string;
++  readonly working?: boolean | undefined;
++  readonly onlyWorking?: boolean | undefined;
++  readonly label?: string | undefined;
++  readonly startedAt?: string | null | undefined;
++  readonly runningCount?: number | undefined;
++  readonly unseenCount?: number | undefined;
++  readonly badgeLabel?: string | undefined;
 +}
 +
 +export type PluginThreadActivityResolver = (
@@ -80,16 +80,17 @@ new file mode 100644
 +    if (merged === null) {
 +      merged = next;
 +    } else {
++      const prev: PluginThreadActivity = merged;
 +      merged = {
-+        ...merged,
++        ...prev,
 +        ...next,
-+        working: Boolean(merged.working || next.working),
-+        onlyWorking: Boolean(merged.onlyWorking ?? next.onlyWorking),
-+        runningCount: (merged.runningCount ?? 0) + (next.runningCount ?? 0),
-+        unseenCount: (merged.unseenCount ?? 0) + (next.unseenCount ?? 0),
-+        startedAt: merged.startedAt ?? next.startedAt ?? null,
-+        label: next.label ?? merged.label,
-+        badgeLabel: next.badgeLabel ?? merged.badgeLabel,
++        working: Boolean(prev.working || next.working),
++        onlyWorking: Boolean(prev.onlyWorking ?? next.onlyWorking),
++        runningCount: (prev.runningCount ?? 0) + (next.runningCount ?? 0),
++        unseenCount: (prev.unseenCount ?? 0) + (next.unseenCount ?? 0),
++        startedAt: prev.startedAt ?? next.startedAt ?? null,
++        label: next.label ?? prev.label,
++        badgeLabel: next.badgeLabel ?? prev.badgeLabel,
 +      };
 +    }
 +  }
@@ -99,7 +100,7 @@ diff --git a/apps/server/src/plugins/PluginLoader.ts b/apps/server/src/plugins/P
 new file mode 100644
 --- /dev/null
 +++ b/apps/server/src/plugins/PluginLoader.ts
-@@ -0,0 +1,2177 @@
+@@ -0,0 +1,2179 @@
 +// @t3-plugin-loader-patched
 +// oxlint-disable effecttsgo/node-builtin-import -- Plugin loader manages local disk plugin dirs and dynamic ESM imports.
 +import * as NodeCrypto from "node:crypto";
@@ -113,9 +114,9 @@ new file mode 100644
 +import {
 +  AuthOrchestrationReadScope,
 +  AuthSettingsWriteScope,
-+  isProviderNativeSubagentThread,
-+  ThreadId,
-+} from "@t3tools/contracts";
++} from "@t3tools/contracts/auth";
++import { ThreadId } from "@t3tools/contracts/baseSchemas";
++import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
 +import * as Digest from "effect/crypto/Digest";
 +import * as Effect from "effect/Effect";
 +import * as Layer from "effect/Layer";
@@ -141,7 +142,6 @@ new file mode 100644
 +const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 +const NATIVE_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 +const ENTRY_PATH_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\u0000?#:]+$/;
-+const ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] as const;
 +const MAX_BUNDLE_FILES = 100;
 +const MAX_BUNDLE_BYTES = 5 * 1024 * 1024;
 +const MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024;
@@ -2270,9 +2270,12 @@ new file mode 100644
 +  );
 +
 +  return Layer.mergeAll(
-+    ...ALLOWED_METHODS.map((method) =>
-+      HttpRouter.add(method, `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
-+    ),
++    HttpRouter.add("GET", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
++    HttpRouter.add("POST", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
++    HttpRouter.add("PUT", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
++    HttpRouter.add("PATCH", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
++    HttpRouter.add("DELETE", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
++    HttpRouter.add("OPTIONS", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
 +  );
 +});
 +
@@ -2281,7 +2284,7 @@ diff --git a/apps/web/src/plugins/pluginRuntime.ts b/apps/web/src/plugins/plugin
 new file mode 100644
 --- /dev/null
 +++ b/apps/web/src/plugins/pluginRuntime.ts
-@@ -0,0 +1,993 @@
+@@ -0,0 +1,994 @@
 +// @t3-plugin-loader-patched
 +import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 +import {
@@ -2295,7 +2298,8 @@ new file mode 100644
 +  type PluginThreadActivityResolver,
 +} from "@t3tools/client-runtime/state/plugin-hooks";
 +import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-+import { ThreadId, type EnvironmentId, type ProjectId, type ScopedThreadRef } from "@t3tools/contracts";
++import { ThreadId, type EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 +import * as DateTime from "effect/DateTime";
 +import * as Effect from "effect/Effect";
 +import * as Option from "effect/Option";
@@ -3281,7 +3285,7 @@ new file mode 100644
 +++ b/apps/web/src/components/settings/PluginsSettingsPanel.tsx
 @@ -0,0 +1,1459 @@
 +// @t3-plugin-loader-patched
-+import type { EnvironmentId } from "@t3tools/contracts";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 +import {
 +  BlocksIcon,
@@ -4754,17 +4758,14 @@ new file mode 100644
 diff --git a/packages/client-runtime/package.json b/packages/client-runtime/package.json
 --- a/packages/client-runtime/package.json
 +++ b/packages/client-runtime/package.json
-@@ -543,6 +543,10 @@
-     "./state/thread-selection": {
-       "types": "./src/state/threadSelection.ts",
-       "default": "./src/state/threadSelection.ts"
-+    },
-+    "./state/plugin-hooks": {
-+      "types": "./src/state/pluginHooks.ts",
-+      "default": "./src/state/pluginHooks.ts"
-     },
-     "./state/thread-status": {
-       "types": "./src/state/threadStatus.ts",
+@@ -206,6 +206,7 @@
+     "./state/thread-groups": "./src/state/threadGroups.ts",
+     "./state/thread-list": "./src/state/threadList.ts",
+     "./state/thread-selection": "./src/state/threadSelection.ts",
++    "./state/plugin-hooks": "./src/state/pluginHooks.ts",
+     "./state/thread-status": "./src/state/threadStatus.ts",
+     "./state/thread-list-environments": "./src/state/threadListEnvironments.ts",
+     "./state/saved-drafts": "./src/state/savedDrafts.ts",
 diff --git a/packages/client-runtime/src/state/threadInbox.ts b/packages/client-runtime/src/state/threadInbox.ts
 --- a/packages/client-runtime/src/state/threadInbox.ts
 +++ b/packages/client-runtime/src/state/threadInbox.ts
@@ -4776,7 +4777,7 @@ diff --git a/packages/client-runtime/src/state/threadInbox.ts b/packages/client-
  
  type WorkingThreadInput = Pick<
    EnvironmentThreadShell,
-@@ -24,6 +25,7 @@
+@@ -31,6 +32,7 @@
    if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
    if (thread.pendingSubagentRequest != null) return false;
    if (thread.remoteWorking) return true;
@@ -4814,7 +4815,7 @@ diff --git a/packages/client-runtime/src/state/threadStatus.ts b/packages/client
 diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
 --- a/apps/server/src/server.ts
 +++ b/apps/server/src/server.ts
-@@ -221,6 +221,7 @@
+@@ -226,6 +226,7 @@
  import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
  import * as CloudHttp from "./cloud/http.ts";
  import * as GuestHttp from "./guest/http.ts";
@@ -4822,7 +4823,7 @@ diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
  import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
  import * as CloudLink from "./cloud/CloudLink.ts";
  import * as HostEnrollment from "./cloud/HostEnrollment.ts";
-@@ -1010,6 +1011,7 @@
+@@ -1055,6 +1056,7 @@
      ServerHttp.layerAssetRoute,
      ServerHttp.layerAttachmentUploadRoute,
      GuestHttp.layer,
@@ -4864,7 +4865,7 @@ diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -40,6 +40,7 @@
+@@ -42,6 +42,7 @@
    | "/settings/secrets"
    | "/settings/maintenance"
    | "/settings/labs"
@@ -4872,15 +4873,15 @@ diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/c
    | "/settings/about"
    | "/settings/archived";
  
-@@ -123,6 +124,7 @@
+@@ -125,6 +126,7 @@
    "/settings/secrets": msg("Secrets"),
    "/settings/maintenance": msg("Maintenance"),
    "/settings/labs": msg("Labs"),
 +  "/settings/plugins": msg("Plugins"),
    "/settings/about": msg("About"),
    "/settings/voice": msg("Voice"),
-   "/settings/archived": msg("Archive"),
-@@ -178,7 +180,7 @@
+   "/settings/archived": msg({
+@@ -182,7 +184,7 @@
    {
      heading: msg("More"),
      headingHidden: true,
@@ -4889,7 +4890,7 @@ diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/c
    },
  ];
  
-@@ -1766,6 +1768,7 @@
+@@ -1847,6 +1849,7 @@
    "/settings/tools": null,
    "/settings/maintenance": null,
    "/settings/labs": null,
@@ -4908,7 +4909,7 @@ diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/
    PlugIcon,
    createLucideIcon,
    CalendarClockIcon,
-@@ -123,6 +124,7 @@
+@@ -122,6 +123,7 @@
    "/settings/secrets": KeyRoundIcon,
    "/settings/maintenance": WrenchIcon,
    "/settings/labs": FlaskConicalIcon,
@@ -4919,7 +4920,7 @@ diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/
 diff --git a/apps/web/src/routes/_chat.settings.tsx b/apps/web/src/routes/_chat.settings.tsx
 --- a/apps/web/src/routes/_chat.settings.tsx
 +++ b/apps/web/src/routes/_chat.settings.tsx
-@@ -150,7 +150,8 @@
+@@ -161,7 +161,8 @@
    const contentScopeKey =
      pathname === "/settings/diagnostics" ||
      pathname === "/settings/providers" ||
@@ -4929,7 +4930,7 @@ diff --git a/apps/web/src/routes/_chat.settings.tsx b/apps/web/src/routes/_chat.
        ? environment?.environmentId
        : JSON.stringify(search);
    const [restoreSignal, setRestoreSignal] = useState(0);
-@@ -193,7 +194,8 @@
+@@ -204,7 +205,8 @@
        singleEnvironment={
          pathname === "/settings/providers" ||
          pathname === "/settings/secrets" ||
@@ -4942,7 +4943,7 @@ diff --git a/apps/web/src/routes/_chat.settings.tsx b/apps/web/src/routes/_chat.
 diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
 --- a/apps/web/src/routeTree.gen.ts
 +++ b/apps/web/src/routeTree.gen.ts
-@@ -39,6 +39,7 @@
+@@ -40,6 +40,7 @@
  import { Route as ChatSettingsOpenSourceLicensesRouteImport } from './routes/_chat.settings.open-source-licenses'
  import { Route as ChatSettingsMaintenanceRouteImport } from './routes/_chat.settings.maintenance'
  import { Route as ChatSettingsLabsRouteImport } from './routes/_chat.settings.labs'
@@ -4950,7 +4951,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
  import { Route as ChatSettingsKeybindingsRouteImport } from './routes/_chat.settings.keybindings'
  import { Route as ChatSettingsIntegrationsRouteImport } from './routes/_chat.settings.integrations'
  import { Route as ChatSettingsGeneralRouteImport } from './routes/_chat.settings.general'
-@@ -208,6 +209,11 @@
+@@ -214,6 +215,11 @@
  const ChatSettingsLabsRoute = ChatSettingsLabsRouteImport.update({
    id: '/labs',
    path: '/labs',
@@ -4962,7 +4963,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
    getParentRoute: () => ChatSettingsRoute,
  } as any)
  const ChatSettingsKeybindingsRoute = ChatSettingsKeybindingsRouteImport.update({
-@@ -333,6 +339,7 @@
+@@ -340,6 +346,7 @@
    '/settings/integrations': typeof ChatSettingsIntegrationsRoute
    '/settings/keybindings': typeof ChatSettingsKeybindingsRoute
    '/settings/labs': typeof ChatSettingsLabsRoute
@@ -4970,7 +4971,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
    '/settings/maintenance': typeof ChatSettingsMaintenanceRoute
    '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
    '/settings/projects': typeof ChatSettingsProjectsRoute
-@@ -381,6 +388,7 @@
+@@ -389,6 +396,7 @@
    '/settings/integrations': typeof ChatSettingsIntegrationsRoute
    '/settings/keybindings': typeof ChatSettingsKeybindingsRoute
    '/settings/labs': typeof ChatSettingsLabsRoute
@@ -4978,7 +4979,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
    '/settings/maintenance': typeof ChatSettingsMaintenanceRoute
    '/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
    '/settings/projects': typeof ChatSettingsProjectsRoute
-@@ -431,6 +439,7 @@
+@@ -440,6 +448,7 @@
    '/_chat/settings/integrations': typeof ChatSettingsIntegrationsRoute
    '/_chat/settings/keybindings': typeof ChatSettingsKeybindingsRoute
    '/_chat/settings/labs': typeof ChatSettingsLabsRoute
@@ -4986,7 +4987,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
    '/_chat/settings/maintenance': typeof ChatSettingsMaintenanceRoute
    '/_chat/settings/open-source-licenses': typeof ChatSettingsOpenSourceLicensesRoute
    '/_chat/settings/projects': typeof ChatSettingsProjectsRoute
-@@ -481,6 +490,7 @@
+@@ -491,6 +500,7 @@
      | '/settings/integrations'
      | '/settings/keybindings'
      | '/settings/labs'
@@ -4994,7 +4995,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
      | '/settings/maintenance'
      | '/settings/open-source-licenses'
      | '/settings/projects'
-@@ -529,6 +539,7 @@
+@@ -540,6 +550,7 @@
      | '/settings/integrations'
      | '/settings/keybindings'
      | '/settings/labs'
@@ -5002,7 +5003,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
      | '/settings/maintenance'
      | '/settings/open-source-licenses'
      | '/settings/projects'
-@@ -578,6 +589,7 @@
+@@ -590,6 +601,7 @@
      | '/_chat/settings/integrations'
      | '/_chat/settings/keybindings'
      | '/_chat/settings/labs'
@@ -5010,7 +5011,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
      | '/_chat/settings/maintenance'
      | '/_chat/settings/open-source-licenses'
      | '/_chat/settings/projects'
-@@ -819,6 +831,13 @@
+@@ -839,6 +851,13 @@
        preLoaderRoute: typeof ChatSettingsLabsRouteImport
        parentRoute: typeof ChatSettingsRoute
      }
@@ -5024,7 +5025,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
      '/_chat/settings/keybindings': {
        id: '/_chat/settings/keybindings'
        path: '/keybindings'
-@@ -957,6 +976,7 @@
+@@ -977,6 +996,7 @@
    ChatSettingsIntegrationsRoute: typeof ChatSettingsIntegrationsRoute
    ChatSettingsKeybindingsRoute: typeof ChatSettingsKeybindingsRoute
    ChatSettingsLabsRoute: typeof ChatSettingsLabsRoute
@@ -5032,7 +5033,7 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
    ChatSettingsMaintenanceRoute: typeof ChatSettingsMaintenanceRoute
    ChatSettingsOpenSourceLicensesRoute: typeof ChatSettingsOpenSourceLicensesRoute
    ChatSettingsProjectsRoute: typeof ChatSettingsProjectsRoute
-@@ -988,6 +1008,7 @@
+@@ -1008,6 +1028,7 @@
    ChatSettingsIntegrationsRoute: ChatSettingsIntegrationsRoute,
    ChatSettingsKeybindingsRoute: ChatSettingsKeybindingsRoute,
    ChatSettingsLabsRoute: ChatSettingsLabsRoute,
@@ -5043,15 +5044,15 @@ diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -11,6 +11,7 @@
+@@ -14,6 +14,7 @@
  } from "./chat/threadContextDrag";
  import { discardComposerDraft } from "../lib/discardComposerDraft";
  import { requestCustomSnooze } from "./customSnoozeDialogStore";
 +import { getPluginHooksVersion, subscribePluginHooks } from "@t3tools/client-runtime/state/plugin-hooks"; // @t3-plugin-loader-patched
  import { useAtomValue } from "@effect/atom-react";
  import * as Option from "effect/Option";
- import { Atom } from "effect/reactivity";
-@@ -590,6 +591,7 @@
+ import * as Atom from "effect/reactivity/Atom";
+@@ -601,6 +602,7 @@
        ? settledTail.count
        : THREAD_LIST_SETTLED_INITIAL_COUNT;
  
@@ -5059,7 +5060,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const partition = partitionSidebarThreads({
      threads,
      scopedProjectKeys,
-@@ -599,7 +601,7 @@
+@@ -610,7 +612,7 @@
      optimisticDrop,
      workingShelfEnabled,
      sortActiveBySend: folderGroups !== null,
@@ -5071,7 +5072,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -55,6 +55,7 @@
+@@ -52,6 +52,7 @@
    ClockIcon,
    FolderGit2Icon,
    GitBranchIcon,
@@ -5079,7 +5080,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
    PinIcon,
    PinOffIcon,
    SquarePenIcon,
-@@ -108,9 +109,12 @@
+@@ -106,9 +107,12 @@
    UserFilledIcon,
  } from "../Icons";
  import {
@@ -5092,7 +5093,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
    type ThreadListStatus,
  } from "@t3tools/client-runtime/state/thread-status";
  import {
-@@ -738,6 +742,7 @@
+@@ -736,6 +740,7 @@
      readonly status: ThreadListStatus;
      /** The thread works on an active goal. */
      readonly goal: boolean;
@@ -5100,7 +5101,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
      readonly woke: boolean;
      readonly unread: boolean;
    },
-@@ -747,9 +752,11 @@
+@@ -745,9 +750,11 @@
          label:
            input.status === "preparing"
              ? gt`Setting up`
@@ -5115,7 +5116,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
          icon: "working" as const,
          className: "text-info-foreground",
        }
-@@ -820,6 +827,7 @@
+@@ -818,6 +825,7 @@
    wokeAt: string | null,
    gt: ReturnType<typeof useGT>,
  ) {
@@ -5123,7 +5124,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
    const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
    const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
    const wokeAtDate = wokeAt === null ? null : parseTimestampDate(wokeAt);
-@@ -843,6 +851,7 @@
+@@ -841,6 +849,7 @@
        : resolveThreadStatusPresentation(gt, {
            status,
            goal: thread.goal?.status === "active",
@@ -5131,7 +5132,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
            woke: isWoke,
            unread: isUnread,
          });
-@@ -855,9 +864,12 @@
+@@ -853,9 +862,12 @@
    thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
  }) {
    const { topStatus, status, thread } = props;
@@ -5145,7 +5146,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
        : status === "waiting"
          ? (thread.latestRun?.completedAt ?? null)
          : null;
-@@ -1129,9 +1141,11 @@
+@@ -1127,9 +1139,11 @@
      props.wokeAt,
      gt,
    );
@@ -5158,7 +5159,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
      isWoke,
      isActive: props.isActive,
      isSelected,
-@@ -1697,8 +1711,45 @@
+@@ -1701,8 +1715,45 @@
          );
        case "terminals":
          return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
@@ -5209,7 +5210,7 @@ diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src
 diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
 --- a/apps/web/src/rightPanelStore.ts
 +++ b/apps/web/src/rightPanelStore.ts
-@@ -29,6 +29,7 @@
+@@ -30,6 +30,7 @@
    "pull-request",
    "pull-requests",
    "subagents",
@@ -5217,7 +5218,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
    "issue",
    "thread",
    "linked-thread",
-@@ -93,6 +94,13 @@
+@@ -94,6 +95,13 @@
      }
    | { id: "pull-requests"; kind: "pull-requests" }
    | { id: "subagents"; kind: "subagents" }
@@ -5231,7 +5232,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
    /**
     * An issue opened in the issues list's shared panel, or beside a thread. Like `pull-request`,
     * the reference lives in the id so several issues can stay open as peer tabs.
-@@ -173,6 +181,7 @@
+@@ -174,6 +182,7 @@
    maximized?: true;
    proactiveDiffTurnId?: RunId;
    proactiveSubagentsKey?: string;
@@ -5239,7 +5240,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
    proactivePullRequestsKey?: string;
  }
  
-@@ -213,8 +222,18 @@
+@@ -214,8 +223,18 @@
      ref: ScopedThreadRef,
      kind: Exclude<
        RightPanelKind,
@@ -5259,7 +5260,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
    ) => void;
    /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
    openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
-@@ -350,6 +369,7 @@
+@@ -351,6 +370,7 @@
      | "thread"
      | "linked-thread"
      | "workflow-run"
@@ -5267,7 +5268,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
    >,
  ): RightPanelSurface => {
    switch (kind) {
-@@ -1150,6 +1170,33 @@
+@@ -1208,6 +1228,33 @@
              );
            }),
          ),
@@ -5304,7 +5305,7 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
 diff --git a/apps/web/src/closedViewStore.ts b/apps/web/src/closedViewStore.ts
 --- a/apps/web/src/closedViewStore.ts
 +++ b/apps/web/src/closedViewStore.ts
-@@ -67,6 +67,8 @@
+@@ -65,6 +65,8 @@
      case "pull-requests":
      case "subagents":
        return surface.id === surface.kind;
@@ -5313,6 +5314,23 @@ diff --git a/apps/web/src/closedViewStore.ts b/apps/web/src/closedViewStore.ts
      case "preview":
        return surface.resourceId === null || typeof surface.resourceId === "string";
      case "file":
+diff --git a/apps/web/src/reopenClosedView.ts b/apps/web/src/reopenClosedView.ts
+--- a/apps/web/src/reopenClosedView.ts
++++ b/apps/web/src/reopenClosedView.ts
+@@ -174,6 +174,13 @@
+     case "linked-thread":
+       panels.openLinkedThread(ref, surface);
+       break;
++    case "plugin": // @t3-plugin-loader-patched
++      panels.openPluginPanel(ref, {
++        pluginId: surface.pluginId,
++        panelId: surface.panelId,
++        ...(surface.title !== undefined ? { title: surface.title } : {}),
++      });
++      break;
+     case "workflow-run":
+       return false;
+     default:
 diff --git a/apps/web/src/components/chat/ChatRightPanel.tsx b/apps/web/src/components/chat/ChatRightPanel.tsx
 --- a/apps/web/src/components/chat/ChatRightPanel.tsx
 +++ b/apps/web/src/components/chat/ChatRightPanel.tsx
@@ -5335,7 +5353,7 @@ diff --git a/apps/web/src/components/chat/ChatRightPanel.tsx b/apps/web/src/comp
 diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
 --- a/apps/web/src/components/RightPanelTabs.tsx
 +++ b/apps/web/src/components/RightPanelTabs.tsx
-@@ -54,6 +54,7 @@
+@@ -50,6 +50,7 @@
    Files,
    Globe2,
    MessagesSquare,
@@ -5343,7 +5361,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
    Plus,
    TerminalSquare,
    Volume2Icon,
-@@ -132,6 +133,8 @@
+@@ -128,6 +129,8 @@
  import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
  import { textDirection } from "~/textDirection";
  import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
@@ -5352,19 +5370,19 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
  
  export interface RightPanelTabsHandle {
    closeSelectedTabs: () => boolean;
-@@ -152,6 +155,7 @@
+@@ -148,6 +151,7 @@
    selectionScope?: string | null;
    surfaces: readonly RightPanelSurface[];
    environmentId: EnvironmentId | null;
-+  threadRef?: import("@t3tools/contracts").ScopedThreadRef | null | undefined;
++  threadRef?: import("@t3tools/contracts/environment").ScopedThreadRef | null | undefined;
    activeSurfaceId: string | null;
    pendingSurfaceIds: ReadonlySet<string>;
    previewSessions: Readonly<Record<string, PreviewSessionSnapshot>>;
-@@ -391,10 +395,12 @@
+@@ -388,10 +392,12 @@
    subagentsAvailable: boolean;
    sideChatAvailable: boolean;
    sideChatDisabledReason: string | null;
-+  threadRef?: import("@t3tools/contracts").ScopedThreadRef | null | undefined;
++  threadRef?: import("@t3tools/contracts/environment").ScopedThreadRef | null | undefined;
  }) {
    const gt = useGT();
    const messages = useMessages();
@@ -5373,13 +5391,13 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
  
    const actions = [
      {
-@@ -483,6 +489,23 @@
+@@ -480,6 +486,23 @@
            },
          ]
        : []),
 +    ...pluginPanels.map((panel) => ({
-+      label: panel.title as unknown as ReturnType<typeof msg>,
-+      description: (panel.description ?? "") as unknown as ReturnType<typeof msg>,
++      label: panel.title,
++      description: panel.description ?? "",
 +      icon: typeof panel.icon === "function" ? panel.icon : Network,
 +      shortcut: panel.shortcut ?? "",
 +      available: true,
@@ -5397,7 +5415,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
    ] as const;
  
    type SurfaceAction = (typeof actions)[number];
-@@ -683,6 +706,8 @@
+@@ -680,6 +703,8 @@
        return resolve(msg("Linked items"));
      case "subagents":
        return resolve(msg("Subagents"));
@@ -5406,7 +5424,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
      case "issue":
        // A git host numbers its issues; a tracker with keys of its own, such as Linear, names them.
        return /^\d+$/.test(surface.key) ? `#${surface.key}` : surface.key;
-@@ -800,6 +825,11 @@
+@@ -797,6 +822,11 @@
            ) : null}
          </>
        );
@@ -5418,7 +5436,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
      case "issue":
        return <IssueSurfaceIcon surface={surface} environmentId={environmentId} />;
      case "thread":
-@@ -1362,6 +1392,7 @@
+@@ -1367,6 +1397,7 @@
      });
    };
  
@@ -5426,12 +5444,12 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
    const addSurfaceActions = [
      {
        label: msg("Browser"),
-@@ -1446,6 +1477,22 @@
+@@ -1451,6 +1482,22 @@
            },
          ]
        : []),
 +    ...pluginPanels.map((panel) => ({
-+      label: panel.title as unknown as ReturnType<typeof msg>,
++      label: panel.title,
 +      icon: typeof panel.icon === "function" ? panel.icon : Network,
 +      shortcut: panel.shortcut ?? "",
 +      available: true,
@@ -5449,7 +5467,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
    ] as const;
    const canAddSurface = addSurfaceActions.some((action) => action.available);
  
-@@ -1981,6 +2028,7 @@
+@@ -1987,6 +2034,7 @@
          {props.activeSurfaceId === null ? (
            <RightPanelEmptyState
              open={props.open ?? true}
@@ -5460,7 +5478,7 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
 diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
 --- a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
 +++ b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
-@@ -16,6 +16,7 @@
+@@ -15,6 +15,7 @@
  import { LinkedThreadPane } from "./LinkedThreadPane";
  import SideThreadPane from "./SideThreadPane";
  import { ThreadSubagentsPanel } from "./ThreadSubagentsPanel";
@@ -5468,7 +5486,7 @@ diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/we
  import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
  import type { ShortcutMatchContext } from "../../keybindings";
  import { trackRequiredChunkLoad } from "../../lib/chunkReloadGuard";
-@@ -266,6 +267,16 @@
+@@ -409,6 +410,16 @@
        );
      case "subagents":
        return <ThreadSubagentsPanel key={scopedThreadKey(threadRef)} threadRef={threadRef} />;
@@ -5485,8 +5503,8 @@ diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/we
      case "thread":
        // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
        return (
-@@ -352,3 +363,22 @@
-     }
+@@ -459,3 +470,22 @@
+       return null;
    }
  }
 +
@@ -5511,7 +5529,7 @@ diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/we
 diff --git a/apps/web/src/components/chat/ThreadSubagentsPanel.tsx b/apps/web/src/components/chat/ThreadSubagentsPanel.tsx
 --- a/apps/web/src/components/chat/ThreadSubagentsPanel.tsx
 +++ b/apps/web/src/components/chat/ThreadSubagentsPanel.tsx
-@@ -54,6 +54,7 @@
+@@ -55,6 +55,7 @@
  import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
  import { appAtomRegistry } from "~/rpc/atomRegistry";
  import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
@@ -5519,15 +5537,15 @@ diff --git a/apps/web/src/components/chat/ThreadSubagentsPanel.tsx b/apps/web/sr
  import {
    readThreadShell,
    useDescendantSubagentShells,
-@@ -983,6 +984,7 @@
+@@ -1024,6 +1025,7 @@
          }}
        >
          <div data-testid="thread-subagents-panel" className="flex h-full min-h-0 flex-col">
 +          <PluginSubagentQuickActions threadRef={threadRef} />
            <ScrollArea scrollFade className="min-h-0 flex-1">
-             <div className="flex flex-col p-1.5">
-               <ul aria-label={gt`Subagents`} className="m-0 flex list-none flex-col p-0">
-@@ -1025,3 +1027,30 @@
+             <div
+               ref={(node) =>
+@@ -1080,3 +1082,30 @@
      </TooltipProvider>
    );
  }
@@ -5561,7 +5579,7 @@ diff --git a/apps/web/src/components/chat/ThreadSubagentsPanel.tsx b/apps/web/sr
 diff --git a/apps/web/src/lib/copyThreadReference.ts b/apps/web/src/lib/copyThreadReference.ts
 --- a/apps/web/src/lib/copyThreadReference.ts
 +++ b/apps/web/src/lib/copyThreadReference.ts
-@@ -316,6 +316,7 @@
+@@ -323,6 +323,7 @@
        }
        case "pull-requests":
        case "subagents":
@@ -5569,26 +5587,18 @@ diff --git a/apps/web/src/lib/copyThreadReference.ts b/apps/web/src/lib/copyThre
        case "device":
        case "terminal":
        case "workflow-run":
-diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
---- a/apps/web/src/components/ChatMarkdown.tsx
-+++ b/apps/web/src/components/ChatMarkdown.tsx
-@@ -42,6 +42,7 @@
-   MessageSquareIcon,
-   MessageSquareWarningIcon,
-   OctagonAlertIcon,
-+  NetworkIcon, // @t3-plugin-loader-patched
-   PresentationIcon,
-   StarIcon,
-   TriangleAlertIcon,
-@@ -161,6 +162,7 @@
- import { useDiffPanelStore } from "../diffPanelStore";
- import { repositoryFilePath } from "@t3tools/client-runtime/state/thread-repositories";
- import { useOpenIssueLink } from "../lib/openIssueLink";
-+import { isPluginAllowedMarkdownHref, resolvePluginMarkdownLink } from "../plugins/pluginRuntime";
- import {
-   preloadIssueDetailPanel,
-   preloadPullRequestDetailPanel,
-@@ -472,6 +474,7 @@
+diff --git a/apps/web/src/components/chat/markdownUrlTransform.ts b/apps/web/src/components/chat/markdownUrlTransform.ts
+--- a/apps/web/src/components/chat/markdownUrlTransform.ts
++++ b/apps/web/src/components/chat/markdownUrlTransform.ts
+@@ -5,6 +5,7 @@
+   parseMarkdownSandboxFileLink,
+ } from "@t3tools/shared/markdownLinks";
+ import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
++import { isPluginAllowedMarkdownHref } from "../../plugins/pluginRuntime"; // @t3-plugin-loader-patched
+ 
+ import { isLocalEditorFileHref, rewriteMarkdownFileUriHref } from "../../markdown-links";
+ 
+@@ -30,6 +31,7 @@
    if (parseAssistantCitationHref(href)) return href;
    if (parseComposerContextHref(href)) return href;
    if (parseThreadLinkHref(href)) return href;
@@ -5596,13 +5606,32 @@ diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/
    if (isWindowsDrivePathHref(href)) return href;
    if (isLocalEditorFileHref(href)) return href;
    if (parseMarkdownSandboxFileLink(href)) return href;
-@@ -1650,6 +1653,30 @@
-     const trailing = after !== undefined && CITATION_ENDS_BLOCK.test(text.slice(after));
-     if (citation) {
-       return <AssistantCitationEmbed citation={citation} leading={leading} trailing={trailing} />;
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -54,6 +54,7 @@
+   MessageSquareIcon,
+   MessageSquareWarningIcon,
+   OctagonAlertIcon,
++  NetworkIcon, // @t3-plugin-loader-patched
+   PresentationIcon,
+   StarIcon,
+   TriangleAlertIcon,
+@@ -165,6 +166,7 @@
+ import { useDiffPanelStore } from "../diffPanelStore";
+ import { findLatestTurnChangingFile } from "@t3tools/client-runtime/state/thread-checkpoints";
+ import { useOpenIssueLink } from "../lib/openIssueLink";
++import { resolvePluginMarkdownLink } from "../plugins/pluginRuntime";
+ import {
+   preloadIssueDetailPanel,
+   preloadPullRequestDetailPanel,
+@@ -1664,6 +1666,30 @@
+       return (
+         <AssistantCitationEmbed citation={citation} leading={leadsBlock()} trailing={endsBlock()} />
+       );
 +    }
 +    const pluginLink = href
-+      ? resolvePluginMarkdownLink({ href, text: hastPlainTextDeep(node), threadRef })
++      ? resolvePluginMarkdownLink({ href, text: hastPlainTextDeep(node), threadRef: threadRef ?? null })
 +      : null;
 +    if (pluginLink !== null) {
 +      if (
@@ -5623,7 +5652,7 @@ diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/
 +          </button>
 +        );
 +      }
-+      return pluginLink;
++      return pluginLink as ReactNode;
      }
      const threadLink = href ? parseChatThreadLinkHref(href, environmentId) : null;
      if (threadLink) {
