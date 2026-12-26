@@ -29,9 +29,9 @@ class PluginPatcherFixtureTests(unittest.TestCase):
     def _create_minimal_upstream_tree(self, root: pathlib.Path) -> None:
         files = {
             "packages/client-runtime/package.json": (
-                '{\n  "exports": {\n    "./state/thread-status": {\n'
-                '      "types": "./src/state/threadStatus.ts",\n'
-                '      "default": "./src/state/threadStatus.ts"\n    }\n  }\n}\n'
+                '{\n  "exports": {\n'
+                '    "./state/thread-status": "./src/state/threadStatus.ts",\n'
+                '    "./state/other": "./src/state/other.ts"\n  }\n}\n'
             ),
             "packages/client-runtime/src/state/threadInbox.ts": (
                 'import { effectiveSnoozed } from "./threadSettled.ts";\n'
@@ -127,6 +127,9 @@ class PluginPatcherFixtureTests(unittest.TestCase):
             "apps/web/src/closedViewStore.ts": (
                 '    case "subagents":\n      return surface.id === surface.kind;\n'
             ),
+            "apps/web/src/reopenClosedView.ts": (
+                '    case "workflow-run":\n      return false;\n'
+            ),
             "apps/web/src/components/chat/ChatRightPanel.tsx": (
                 '      <RightPanelTabs\n        {...tabs}\n        mode="inline" />\n'
                 '      <RightPanelTabs\n        {...tabs}\n        mode="sheet" />\n'
@@ -168,10 +171,16 @@ class PluginPatcherFixtureTests(unittest.TestCase):
             "apps/web/src/lib/copyThreadReference.ts": (
                 '      case "subagents":\n      case "device":\n'
             ),
+            "apps/web/src/components/chat/markdownUrlTransform.ts": (
+                'import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";\n'
+                'export function markdownUrlTransform(href: string) {\n'
+                '  if (parseThreadLinkHref(href)) return href;\n'
+                '  return href;\n'
+                '}\n'
+            ),
             "apps/web/src/components/ChatMarkdown.tsx": (
                 '  PresentationIcon,\n'
                 'import { useOpenIssueLink } from "../lib/openIssueLink";\n'
-                '  if (parseThreadLinkHref(href)) return href;\n'
                 '    const threadLink = href ? parseChatThreadLinkHref(href, environmentId) : null;\n'
             ),
         }

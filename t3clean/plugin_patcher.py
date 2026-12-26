@@ -67,13 +67,13 @@ _PLUGIN_HOOKS_TS = r'''// @t3-plugin-loader-patched
 import type { EnvironmentThreadShell } from "./models.ts";
 
 export interface PluginThreadActivity {
-  readonly working?: boolean;
-  readonly onlyWorking?: boolean;
-  readonly label?: string;
-  readonly startedAt?: string | null;
-  readonly runningCount?: number;
-  readonly unseenCount?: number;
-  readonly badgeLabel?: string;
+  readonly working?: boolean | undefined;
+  readonly onlyWorking?: boolean | undefined;
+  readonly label?: string | undefined;
+  readonly startedAt?: string | null | undefined;
+  readonly runningCount?: number | undefined;
+  readonly unseenCount?: number | undefined;
+  readonly badgeLabel?: string | undefined;
 }
 
 export type PluginThreadActivityResolver = (
@@ -140,16 +140,17 @@ export function resolvePluginThreadActivity(
     if (merged === null) {
       merged = next;
     } else {
+      const prev: PluginThreadActivity = merged;
       merged = {
-        ...merged,
+        ...prev,
         ...next,
-        working: Boolean(merged.working || next.working),
-        onlyWorking: Boolean(merged.onlyWorking ?? next.onlyWorking),
-        runningCount: (merged.runningCount ?? 0) + (next.runningCount ?? 0),
-        unseenCount: (merged.unseenCount ?? 0) + (next.unseenCount ?? 0),
-        startedAt: merged.startedAt ?? next.startedAt ?? null,
-        label: next.label ?? merged.label,
-        badgeLabel: next.badgeLabel ?? merged.badgeLabel,
+        working: Boolean(prev.working || next.working),
+        onlyWorking: Boolean(prev.onlyWorking ?? next.onlyWorking),
+        runningCount: (prev.runningCount ?? 0) + (next.runningCount ?? 0),
+        unseenCount: (prev.unseenCount ?? 0) + (next.unseenCount ?? 0),
+        startedAt: prev.startedAt ?? next.startedAt ?? null,
+        label: next.label ?? prev.label,
+        badgeLabel: next.badgeLabel ?? prev.badgeLabel,
       };
     }
   }
@@ -170,9 +171,9 @@ import * as NodeZlib from "node:zlib";
 import {
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
-  isProviderNativeSubagentThread,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -198,7 +199,6 @@ export const PLUGINS_ROUTE_PREFIX = "/api/plugins";
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const NATIVE_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const ENTRY_PATH_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\u0000?#:]+$/;
-const ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] as const;
 const MAX_BUNDLE_FILES = 100;
 const MAX_BUNDLE_BYTES = 5 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024;
@@ -2327,9 +2327,12 @@ const makePluginHostRuntime = Effect.gen(function* () {
   );
 
   return Layer.mergeAll(
-    ...ALLOWED_METHODS.map((method) =>
-      HttpRouter.add(method, `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
-    ),
+    HttpRouter.add("GET", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
+    HttpRouter.add("POST", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
+    HttpRouter.add("PUT", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
+    HttpRouter.add("PATCH", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
+    HttpRouter.add("DELETE", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
+    HttpRouter.add("OPTIONS", `${PLUGINS_ROUTE_PREFIX}/*`, handleRequest()),
   );
 });
 
@@ -2349,7 +2352,8 @@ import {
   type PluginThreadActivityResolver,
 } from "@t3tools/client-runtime/state/plugin-hooks";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import { ThreadId, type EnvironmentId, type ProjectId, type ScopedThreadRef } from "@t3tools/contracts";
+import { ThreadId, type EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -3332,7 +3336,7 @@ export function startPluginRuntime(): void {
 '''
 
 _PLUGINS_SETTINGS_PANEL_TSX = r'''// @t3-plugin-loader-patched
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BlocksIcon,
@@ -4824,6 +4828,21 @@ def _replace_once(source: str, old: str, new: str, *, rule_id: str, rel_path: st
 
 
 def _patch_client_runtime_package_json(source: str) -> tuple[str, str]:
+    string_needle = '    "./state/thread-status": "./src/state/threadStatus.ts",'
+    if string_needle in source:
+        insertion = (
+            '    "./state/plugin-hooks": "./src/state/pluginHooks.ts",\n'
+            + string_needle
+        )
+        out = _replace_once(
+            source,
+            string_needle,
+            insertion,
+            rule_id="client-runtime-exports",
+            rel_path="packages/client-runtime/package.json",
+        )
+        return out, "export ./state/plugin-hooks"
+
     needle = '    "./state/thread-status": {'
     insertion = (
         '    "./state/plugin-hooks": {\n'
@@ -5433,14 +5452,14 @@ def _patch_right_panel_tabs(source: str) -> tuple[str, str]:
     out = _replace_once(
         out,
         '  surfaces: readonly RightPanelSurface[];\n  environmentId: EnvironmentId | null;',
-        '  surfaces: readonly RightPanelSurface[];\n  environmentId: EnvironmentId | null;\n  threadRef?: import("@t3tools/contracts").ScopedThreadRef | null | undefined;',
+        '  surfaces: readonly RightPanelSurface[];\n  environmentId: EnvironmentId | null;\n  threadRef?: import("@t3tools/contracts/environment").ScopedThreadRef | null | undefined;',
         rule_id="right-panel-tabs-plugin",
         rel_path="apps/web/src/components/RightPanelTabs.tsx",
     )
     out = _replace_once(
         out,
         '  sideChatDisabledReason: string | null;\n}) {',
-        '  sideChatDisabledReason: string | null;\n  threadRef?: import("@t3tools/contracts").ScopedThreadRef | null | undefined;\n}) {',
+        '  sideChatDisabledReason: string | null;\n  threadRef?: import("@t3tools/contracts/environment").ScopedThreadRef | null | undefined;\n}) {',
         rule_id="right-panel-tabs-plugin",
         rel_path="apps/web/src/components/RightPanelTabs.tsx",
     )
@@ -5484,8 +5503,8 @@ def _patch_right_panel_tabs(source: str) -> tuple[str, str]:
         '        ]\n'
         '      : []),\n'
         '    ...pluginPanels.map((panel) => ({\n'
-        '      label: panel.title as unknown as ReturnType<typeof msg>,\n'
-        '      description: (panel.description ?? "") as unknown as ReturnType<typeof msg>,\n'
+        '      label: panel.title,\n'
+        '      description: panel.description ?? "",\n'
         '      icon: typeof panel.icon === "function" ? panel.icon : Network,\n'
         '      shortcut: panel.shortcut ?? "",\n'
         '      available: true,\n'
@@ -5561,7 +5580,7 @@ def _patch_right_panel_tabs(source: str) -> tuple[str, str]:
         '        ]\n'
         '      : []),\n'
         '    ...pluginPanels.map((panel) => ({\n'
-        '      label: panel.title as unknown as ReturnType<typeof msg>,\n'
+        '      label: panel.title,\n'
         '      icon: typeof panel.icon === "function" ? panel.icon : Network,\n'
         '      shortcut: panel.shortcut ?? "",\n'
         '      available: true,\n'
@@ -5699,6 +5718,26 @@ def _patch_copy_thread_reference(source: str) -> tuple[str, str]:
     return out, "handle plugin surface in copyThreadReference"
 
 
+def _patch_markdown_url_transform(source: str) -> tuple[str, str]:
+    out = _replace_once(
+        source,
+        'import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";',
+        'import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";\n'
+        'import { isPluginAllowedMarkdownHref } from "../../plugins/pluginRuntime"; // @t3-plugin-loader-patched',
+        rule_id="markdown-url-transform-plugin",
+        rel_path="apps/web/src/components/chat/markdownUrlTransform.ts",
+    )
+    out = _replace_once(
+        out,
+        '  if (parseThreadLinkHref(href)) return href;',
+        '  if (parseThreadLinkHref(href)) return href;\n'
+        '  if (isPluginAllowedMarkdownHref(href)) return href;',
+        rule_id="markdown-url-transform-plugin",
+        rel_path="apps/web/src/components/chat/markdownUrlTransform.ts",
+    )
+    return out, "allow plugin markdown protocols in markdownUrlTransform"
+
+
 def _patch_chat_markdown(source: str) -> tuple[str, str]:
     out = _replace_once(
         source,
@@ -5707,27 +5746,38 @@ def _patch_chat_markdown(source: str) -> tuple[str, str]:
         rule_id="chat-markdown-plugin",
         rel_path="apps/web/src/components/ChatMarkdown.tsx",
     )
-    out = _replace_once(
-        out,
-        'import { useOpenIssueLink } from "../lib/openIssueLink";',
-        'import { useOpenIssueLink } from "../lib/openIssueLink";\n'
-        'import { isPluginAllowedMarkdownHref, resolvePluginMarkdownLink } from "../plugins/pluginRuntime";',
-        rule_id="chat-markdown-plugin",
-        rel_path="apps/web/src/components/ChatMarkdown.tsx",
-    )
-    out = _replace_once(
-        out,
-        '  if (parseThreadLinkHref(href)) return href;',
-        '  if (parseThreadLinkHref(href)) return href;\n'
-        '  if (isPluginAllowedMarkdownHref(href)) return href;',
-        rule_id="chat-markdown-plugin",
-        rel_path="apps/web/src/components/ChatMarkdown.tsx",
-    )
+    has_inline_url_transform = '  if (parseThreadLinkHref(href)) return href;' in out
+    if has_inline_url_transform:
+        out = _replace_once(
+            out,
+            'import { useOpenIssueLink } from "../lib/openIssueLink";',
+            'import { useOpenIssueLink } from "../lib/openIssueLink";\n'
+            'import { isPluginAllowedMarkdownHref, resolvePluginMarkdownLink } from "../plugins/pluginRuntime";',
+            rule_id="chat-markdown-plugin",
+            rel_path="apps/web/src/components/ChatMarkdown.tsx",
+        )
+        out = _replace_once(
+            out,
+            '  if (parseThreadLinkHref(href)) return href;',
+            '  if (parseThreadLinkHref(href)) return href;\n'
+            '  if (isPluginAllowedMarkdownHref(href)) return href;',
+            rule_id="chat-markdown-plugin",
+            rel_path="apps/web/src/components/ChatMarkdown.tsx",
+        )
+    else:
+        out = _replace_once(
+            out,
+            'import { useOpenIssueLink } from "../lib/openIssueLink";',
+            'import { useOpenIssueLink } from "../lib/openIssueLink";\n'
+            'import { resolvePluginMarkdownLink } from "../plugins/pluginRuntime";',
+            rule_id="chat-markdown-plugin",
+            rel_path="apps/web/src/components/ChatMarkdown.tsx",
+        )
     out = _replace_once(
         out,
         '    const threadLink = href ? parseChatThreadLinkHref(href, environmentId) : null;',
         '    const pluginLink = href\n'
-        '      ? resolvePluginMarkdownLink({ href, text: hastPlainTextDeep(node), threadRef })\n'
+        '      ? resolvePluginMarkdownLink({ href, text: hastPlainTextDeep(node), threadRef: threadRef ?? null })\n'
         '      : null;\n'
         '    if (pluginLink !== null) {\n'
         '      if (\n'
@@ -5748,13 +5798,31 @@ def _patch_chat_markdown(source: str) -> tuple[str, str]:
         '          </button>\n'
         '        );\n'
         '      }\n'
-        '      return pluginLink;\n'
+        '      return pluginLink as ReactNode;\n'
         '    }\n'
         '    const threadLink = href ? parseChatThreadLinkHref(href, environmentId) : null;',
         rule_id="chat-markdown-plugin",
         rel_path="apps/web/src/components/ChatMarkdown.tsx",
     )
     return out, "allow plugin markdown protocols and custom link handlers"
+
+
+def _patch_reopen_closed_view(source: str) -> tuple[str, str]:
+    out = _replace_once(
+        source,
+        '    case "workflow-run":\n      return false;',
+        '    case "plugin": // @t3-plugin-loader-patched\n'
+        '      panels.openPluginPanel(ref, {\n'
+        '        pluginId: surface.pluginId,\n'
+        '        panelId: surface.panelId,\n'
+        '        ...(surface.title !== undefined ? { title: surface.title } : {}),\n'
+        '      });\n'
+        '      break;\n'
+        '    case "workflow-run":\n      return false;',
+        rule_id="reopen-closed-view-plugin",
+        rel_path="apps/web/src/reopenClosedView.ts",
+    )
+    return out, "reopen closed plugin panels cleanly"
 
 
 EXISTING_FILE_PATCHES: tuple[tuple[str, str, Callable[[str], tuple[str, str]]], ...] = (
@@ -5772,11 +5840,13 @@ EXISTING_FILE_PATCHES: tuple[tuple[str, str, Callable[[str], tuple[str, str]]], 
     ("sidebar-row-hook", "apps/web/src/components/sidebar/SidebarThreadRow.tsx", _patch_sidebar_thread_row),
     ("right-panel-plugin-kind", "apps/web/src/rightPanelStore.ts", _patch_right_panel_store),
     ("closed-view-plugin", "apps/web/src/closedViewStore.ts", _patch_closed_view_store),
+    ("reopen-closed-view-plugin", "apps/web/src/reopenClosedView.ts", _patch_reopen_closed_view),
     ("chat-right-panel-ref", "apps/web/src/components/chat/ChatRightPanel.tsx", _patch_chat_right_panel),
     ("right-panel-tabs-plugin", "apps/web/src/components/RightPanelTabs.tsx", _patch_right_panel_tabs),
     ("right-panel-surface-plugin", "apps/web/src/components/chat/RightPanelSurfaceContent.tsx", _patch_right_panel_surface_content),
     ("subagents-quick-action", "apps/web/src/components/chat/ThreadSubagentsPanel.tsx", _patch_thread_subagents_panel),
     ("copy-thread-ref-plugin", "apps/web/src/lib/copyThreadReference.ts", _patch_copy_thread_reference),
+    ("markdown-url-transform-plugin", "apps/web/src/components/chat/markdownUrlTransform.ts", _patch_markdown_url_transform),
     ("chat-markdown-plugin", "apps/web/src/components/ChatMarkdown.tsx", _patch_chat_markdown),
 )
 

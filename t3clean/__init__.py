@@ -2,8 +2,8 @@
 
 DEFAULT_REPO_URL = "https://github.com/pingdotgg/t3code.git"
 DEFAULT_NO_TELEMETRY_REPO_URL = "https://github.com/wispchan/t3-code-no-telemetry.git"
-DEFAULT_REF = "v0.1.17"
-DEFAULT_NODE_VERSION = "26.13.1"
+DEFAULT_REF = "v0.1.18"
+DEFAULT_NODE_VERSION = "26.15.1"
 PATCH_MARKER = "// @t3-no-telemetry-patched"
 PLUGIN_PATCH_MARKER = "// @t3-plugin-loader-patched"
 PLUGIN_PATCH_FILENAME = "0003-plugin-loader.patch"
