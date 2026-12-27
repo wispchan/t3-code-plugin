@@ -2,8 +2,10 @@
 
 自用的 **T3 Code 去遥测 + 极薄插件宿主（Plugin Loader）** 构建工具链与链式打包仓库。
 
+> **插件开发与接口文档**：见 [docs/plugin-api.md](./docs/plugin-api.md)（说明本宿主与官方 PR [#40222](https://github.com/pingdotgg/t3code/pull/40222) 插件标准的关系、完整的 `plugin.json` / `WebPluginHost` / `ServerPluginHost` API 参考与最小可运行示例）。
+
 - 复用 [`t3-code-no-telemetry`](https://github.com/wispchan/t3-code-no-telemetry) 发布的 `0001-strip-telemetry.patch` 与 `0002-linux-build-compat.patch`（不重复维护去遥测逻辑）。
-- 在此之上叠加 `0003-plugin-loader.patch`，提供兼容官方 `plugin.json`（`apiVersion: 1`）核心子集的前后端双端插件宿主（以及 `Settings -> 插件` 管理页）。
+- 在此之上叠加 `0003-plugin-loader.patch`，提供兼容官方 PR #40222 `plugin.json`（`apiVersion: 1`）核心子集的前后端双端插件宿主（以及 `Settings -> 插件` 管理页、多文件 ESM 相对导入、URL/zip 安装与双端插件自动同步到远端）。
 - 生成的 Arch 包 `t3-code-plugin` 与 `t3-code-no-telemetry` 双包并存（安装为 `/usr/bin/t3-code-plugin` / `T3 Code (Plugin)`，不替换原包，共享 `~/.t3` 数据与插件目录；由于 Electron 单实例锁，同一时间仅运行其中一个桌面窗口）。
 
 ## 链式 CI 工作流
