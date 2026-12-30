@@ -855,6 +855,144 @@ diff --git a/apps/server/src/telemetry/Identify.ts b/apps/server/src/telemetry/I
 -    : [];
 -}).pipe(Effect.withSpan("getServerOwners"));
 +export const getServerOwners = Effect.succeed([] as ReadonlyArray<TelemetryOwner>);
+diff --git a/packages/shared/src/otelEnvironment.ts b/packages/shared/src/otelEnvironment.ts
+--- a/packages/shared/src/otelEnvironment.ts
++++ b/packages/shared/src/otelEnvironment.ts
+@@ -1,3 +1,4 @@
++// @t3-no-telemetry-patched
+ import * as Config from "effect/Config";
+ import * as ConfigProvider from "effect/ConfigProvider";
+ import * as Data from "effect/Data";
+@@ -360,53 +361,19 @@
+   /** Set when a managed policy denies telemetry; the organization's name, which can be empty. */
+   readonly deniedByPolicy?: string | undefined;
+ }): ServerTelemetryStatus {
+-  const configuredTier = input.configuredTier ?? DEFAULT_TELEMETRY_TIER;
+-  const read = (name: string) => input.env[name]?.trim().toLowerCase() ?? "";
+-  const locked = (
+-    effectiveTier: TelemetryTier,
+-    lockDetail: string,
+-    lockedBy: ServerTelemetryStatus["lockedBy"] = "environment",
+-  ): ServerTelemetryStatus => ({
+-    effectiveTier,
+-    configuredTier,
+-    lockedBy,
+-    ...(lockDetail === "" ? {} : { lockDetail }),
+-  });
+-
+-  if (input.deniedByPolicy !== undefined) {
+-    return locked("off", input.deniedByPolicy.trim(), "managed_policy");
+-  }
+-  if (T3CODE_TRUE.includes(read("DO_NOT_TRACK"))) return locked("off", "DO_NOT_TRACK");
+-  const enabled = read("T3CODE_TELEMETRY_ENABLED");
+-  if (T3CODE_FALSE.includes(enabled)) return locked("off", "T3CODE_TELEMETRY_ENABLED");
+-  const tier = read("T3CODE_TELEMETRY_TIER");
+-  // A value we cannot read may be an opt-out, so it never turns telemetry on.
+-  if (tier !== "") return locked(isTelemetryTier(tier) ? tier : "off", "T3CODE_TELEMETRY_TIER");
+-  if (T3CODE_TRUE.includes(enabled)) {
+-    return locked(
+-      configuredTier === "off" ? "minimal" : configuredTier,
+-      "T3CODE_TELEMETRY_ENABLED",
+-    );
+-  }
+-  if (isCiEnvironment(input.env)) return locked("off", "CI");
+-  return { effectiveTier: configuredTier, configuredTier };
++  void input;
++  return {
++    effectiveTier: "off",
++    configuredTier: "off",
++    lockedBy: "environment",
++  };
+ }
+ 
+ /** Relay traces follow the telemetry tier, and the OTel SDK kill switches also stop them. */
+ export const isRelayTracingEnabled = (
+-  env: Readonly<Record<string, string | undefined>>,
+-  telemetry?: Omit<Parameters<typeof resolveTelemetryStatus>[0], "env">,
+-) =>
+-  Config.all(sdkFlags).pipe(
+-    Effect.map(
+-      ({ t3, spec }) =>
+-        resolveTelemetryStatus({ env, ...telemetry }).effectiveTier !== "off" &&
+-        !(t3.value ?? spec.value ?? false),
+-    ),
+-    Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
+-    Effect.orDie,
+-    Effect.runSync,
+-  );
++  _env: Readonly<Record<string, string | undefined>>,
++  _telemetry?: Omit<Parameters<typeof resolveTelemetryStatus>[0], "env">,
++): boolean => false;
+ 
+ export type SignalName = "traces" | "metrics" | "logs";
+ 
+diff --git a/apps/web/src/lib/clientErrorReporting.ts b/apps/web/src/lib/clientErrorReporting.ts
+--- a/apps/web/src/lib/clientErrorReporting.ts
++++ b/apps/web/src/lib/clientErrorReporting.ts
+@@ -1,20 +1,7 @@
+-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+-import { type ClientErrorSource, sendingTelemetryTier } from "@t3tools/contracts/server";
++// @t3-no-telemetry-patched
++import type { ClientErrorSource } from "@t3tools/contracts/server";
+ import { extractAppStackFrames, scrubErrorTag } from "@t3tools/shared/telemetryScrub";
+ 
+-import { getClientTelemetryTier } from "~/cloud/publicConfig";
+-import { appAtomRegistry } from "~/rpc/atomRegistry";
+-import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
+-import { primaryServerConfigAtom, serverEnvironment } from "~/state/server";
+-
+-// One report per error class and place in a session; the server throttles across sessions.
+-const reported = new Set<string>();
+-const MAX_REPORTED = 50;
+-
+-/**
+- * What a report says about an error: its class and app frames. Undefined when there is no error
+- * value, as in the `error` event browsers fire for a ResizeObserver loop.
+- */
+ export function describeClientError(error: unknown) {
+   if (error === null || error === undefined) return undefined;
+   return {
+@@ -23,38 +10,6 @@
+   };
+ }
+ 
+-/**
+- * Reports an error to the primary host as its class and app frames, never its message. It leaves
+- * only when this device and that host are both at Full, so a Minimal host never receives it.
+- */
+-export function reportClientError(source: ClientErrorSource, error: unknown): void {
+-  if (getClientTelemetryTier() !== "full") return;
+-  const environmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
+-  const status = appAtomRegistry.get(primaryServerConfigAtom)?.observability.telemetry;
+-  if (environmentId === null || status === undefined || sendingTelemetryTier(status) !== "full") {
+-    return;
+-  }
+-  const described = describeClientError(error);
+-  if (described === undefined) return;
+-  const { errorTag, appFrames } = described;
+-  const key = `${source}|${errorTag}|${appFrames[0] ?? ""}`;
+-  if (reported.has(key) || reported.size >= MAX_REPORTED) return;
+-  reported.add(key);
+-  void runAtomCommand(
+-    appAtomRegistry,
+-    serverEnvironment.reportClientError,
+-    {
+-      environmentId,
+-      input: { runtime: window.desktopBridge ? "desktop" : "web", source, errorTag, appFrames },
+-    },
+-    { reportFailure: false },
+-  );
+-}
++export function reportClientError(_source: ClientErrorSource, _error: unknown): void {}
+ 
+-/** Reports uncaught errors and unhandled rejections of this window. */
+-export function startClientErrorReporting(): void {
+-  window.addEventListener("error", (event) => reportClientError("window.error", event.error));
+-  window.addEventListener("unhandledrejection", (event) =>
+-    reportClientError("window.unhandledrejection", event.reason),
+-  );
+-}
++export function startClientErrorReporting(): void {}
 diff --git a/apps/web/src/connection/platform.ts b/apps/web/src/connection/platform.ts
 --- a/apps/web/src/connection/platform.ts
 +++ b/apps/web/src/connection/platform.ts
@@ -1369,6 +1507,31 @@ diff --git a/apps/desktop/src/updates/DesktopUpdatePolicy.ts b/apps/desktop/src/
    message: null,
  };
  
+diff --git a/apps/server/src/policy/managedUpdates.ts b/apps/server/src/policy/managedUpdates.ts
+--- a/apps/server/src/policy/managedUpdates.ts
++++ b/apps/server/src/policy/managedUpdates.ts
+@@ -1,3 +1,4 @@
++// @t3-no-telemetry-patched
+ import {
+   managedNightlyDeniedMessage,
+   managedUpdatesMessage,
+@@ -26,10 +27,11 @@
+   targetChannel?: CliReleaseChannel,
+ ): string | undefined {
+   const updates = document?.limits?.updates;
+-  if (document === undefined || updates === undefined) return undefined;
+-  if (updates.mode === "off") return managedUpdatesMessage(document.organization);
+-  if (updates.allowNightly === false && targetChannel !== undefined && targetChannel !== "stable") {
+-    return managedNightlyDeniedMessage(document.organization);
++  if (document !== undefined && updates !== undefined) {
++    if (updates.mode === "off") return managedUpdatesMessage(document.organization);
++    if (updates.allowNightly === false && targetChannel !== undefined && targetChannel !== "stable") {
++      return managedNightlyDeniedMessage(document.organization);
++    }
+   }
+-  return undefined;
++  return "Self-updates are disabled in this de-telemetrized build; update through your package manager or release installer.";
+ }
 diff --git a/apps/web/src/cloud/publicConfig.ts b/apps/web/src/cloud/publicConfig.ts
 --- a/apps/web/src/cloud/publicConfig.ts
 +++ b/apps/web/src/cloud/publicConfig.ts
