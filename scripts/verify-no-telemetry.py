@@ -17,6 +17,9 @@ LITERALS: tuple[tuple[str, bytes], ...] = (
     ("posthog-host-env", b"T3CODE_POSTHOG_HOST"),
     ("telemetry-key-env", b"T3CODE_TELEMETRY_KEY"),
     ("telemetry-host-env", b"T3CODE_TELEMETRY_HOST"),
+    ("telemetry-flush-batch-env", b"T3CODE_TELEMETRY_FLUSH_BATCH_SIZE"),
+    ("telemetry-max-buffer-env", b"T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS"),
+    ("telemetry-install-id-err", b"Failed to read telemetry install ID"),
     ("analytics-device-id", b"t3code:analytics-device-id"),
 )
 CLERK_RE = re.compile(rb"pk_(?:live|test)_[A-Za-z0-9_-]{12,}")
