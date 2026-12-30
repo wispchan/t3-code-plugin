@@ -1,7 +1,7 @@
 pkgbase = t3-code-plugin
 	pkgdesc = T3 Code desktop application built from source with telemetry stripped and a minimal plugin loader host
 	pkgver = 0.1.18
-	pkgrel = 2
+	pkgrel = 3
 	url = https://github.com/pingdotgg/t3code
 	arch = x86_64
 	arch = aarch64
@@ -53,7 +53,7 @@ pkgbase = t3-code-plugin
 	source = 0002-linux-build-compat.patch
 	source = 0003-plugin-loader.patch
 	sha256sums = 45d356f07dbad7db6ab1e25adcba296fa3895f819643e7ef7a8f619396209a90
-	sha256sums = 3df3daabcf40585beb0830b479562722af4989acf77b44097978922385aaa2dd
+	sha256sums = 5ebd2e651dd6702b7ae728f3b6b69daf03249a6ab16c0348443b6f7ed6550bf8
 	sha256sums = a2d1a5309416f7bcc30bcded817fa8c3ceafd4433e04b46951d92930cd5cee43
 	sha256sums = 53e24aff434332d73eb42e7003600ee665617da01c2426b5c2c2806539018eaf
 
